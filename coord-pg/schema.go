@@ -42,8 +42,7 @@ func (q queries) sql(s string) string {
 // The tables. meta has one row: the schema's version, the store's epoch,
 // and the key-value store's last revision. A lease row is never deleted,
 // so its token outlives every holder; holder is null while it is free.
-const createSchema = `
-CREATE SCHEMA IF NOT EXISTS {schema};
+const createTables = `
 CREATE TABLE {meta} (
 	one boolean PRIMARY KEY DEFAULT true CHECK (one),
 	version integer NOT NULL,
@@ -74,7 +73,7 @@ CREATE TABLE {history} (
 	key text NOT NULL,
 	value bytea,
 	deleted boolean NOT NULL,
-	at timestamptz NOT NULL DEFAULT now()
+	at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE TABLE {counters} (
 	key text NOT NULL,
@@ -85,7 +84,7 @@ CREATE TABLE {counters} (
 );
 `
 
-// install creates the schema if it doesn't exist, and returns the store's
+// install creates the schema and its tables if they don't exist, and returns the store's
 // epoch. Nodes starting together take turns, under a transaction-level
 // advisory lock on the schema's name, so only one creates it.
 func (b *Backend) install(ctx context.Context) (string, error) {
@@ -99,7 +98,17 @@ func (b *Backend) install(ctx context.Context) (string, error) {
 			return err
 		}
 		if !exists {
-			if _, err := tx.Exec(ctx, b.q.sql(createSchema)); err != nil {
+			// CREATE SCHEMA IF NOT EXISTS needs the right to create one even
+			// when it exists, which a role given a schema of its own lacks.
+			if err := tx.QueryRow(ctx, `SELECT to_regnamespace($1) IS NOT NULL`, b.q.schema).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				if _, err := tx.Exec(ctx, b.q.sql(`CREATE SCHEMA {schema}`)); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, b.q.sql(createTables)); err != nil {
 				return err
 			}
 			epoch = "pg-" + randomHex(16)

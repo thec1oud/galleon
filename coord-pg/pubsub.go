@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/thec1oud/galleon/coord"
 	"github.com/thec1oud/galleon/errs"
@@ -46,7 +45,7 @@ func decodeMessage(payload string) (coord.Message, bool) {
 }
 
 func checkTopic(topic string) error {
-	if !utf8.ValidString(topic) || strings.ContainsRune(topic, 0) {
+	if !validText(topic) {
 		return errs.New(errs.InvalidArgument, CodeInvalidArgument, "a topic must be valid UTF-8 without NUL bytes")
 	}
 	return nil
@@ -85,6 +84,10 @@ func (p pubsub) Subscribe(ctx context.Context, topic string) (coord.Subscription
 	s := &subscription{b: p.b, topic: topic, channel: channelName(p.b.cfg.Schema, "p", topic),
 		ch: make(chan coord.Message, subscriptionBuffer), done: make(chan struct{})}
 	p.b.mu.Lock()
+	if p.b.state != stateStarted {
+		p.b.mu.Unlock()
+		return nil, coord.ErrClosed
+	}
 	if p.b.subs[topic] == nil {
 		p.b.subs[topic] = map[*subscription]struct{}{}
 	}

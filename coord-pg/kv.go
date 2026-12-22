@@ -3,7 +3,8 @@ package coordpg
 import (
 	"context"
 	"errors"
-	"sync"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -79,25 +80,30 @@ WITH gone AS (
 ), rev AS (
 	UPDATE {meta} SET kv_revision = kv_revision + (SELECT count(*) FROM gone) WHERE EXISTS (SELECT 1 FROM gone)
 ), told AS (
-	SELECT pg_notify($1, CASE WHEN octet_length(key) <= $2 THEN 'k' || key ELSE 'k' END) FROM numbered
+	SELECT pg_notify($1, 'k' || key) FROM numbered
 )
 SELECT count(*) FROM told`
 
-// maxNotifyKey is the longest key a key-value notification names; a
-// longer one's notification wakes every watcher.
-const maxNotifyKey = 7000
-
-func kvPayload(key string) string {
-	if len(key) > maxNotifyKey {
-		return "k"
+// checkKey refuses a key PostgreSQL can't store. Unlike a lock's, a
+// key-value key is read back, and matched by prefix, so it can't be stored
+// by its hash. A key within maxKey also fits a notification.
+func checkKey(key string) error {
+	if !validText(key) {
+		return errs.New(errs.InvalidArgument, CodeInvalidArgument, "a key must be valid UTF-8 without NUL bytes")
 	}
-	return "k" + key
+	if len(key) > maxKey {
+		return errs.New(errs.InvalidArgument, CodeInvalidArgument, fmt.Sprintf("a key is %d bytes, over the %d allowed", len(key), maxKey))
+	}
+	return nil
 }
 
 type kv struct{ b *Backend }
 
 func (k kv) Get(ctx context.Context, key string) (coord.Entry, error) {
 	if err := k.b.ready(); err != nil {
+		return coord.Entry{}, err
+	}
+	if err := checkKey(key); err != nil {
 		return coord.Entry{}, err
 	}
 	var e coord.Entry
@@ -115,6 +121,9 @@ func (k kv) Get(ctx context.Context, key string) (coord.Entry, error) {
 
 func (k kv) Put(ctx context.Context, key string, value []byte, opts ...coord.PutOption) (uint64, error) {
 	if err := k.b.ready(); err != nil {
+		return 0, err
+	}
+	if err := checkKey(key); err != nil {
 		return 0, err
 	}
 	o := coord.ApplyPutOptions(opts)
@@ -138,7 +147,7 @@ func (k kv) Put(ctx context.Context, key string, value []byte, opts ...coord.Put
 	batch.Queue(k.b.q.sql(lockRevision))
 	var rev *int64
 	var told int64
-	batch.Queue(k.b.q.sql(put), key, value, micros(o.TTL), k.b.events, cond, int64(o.IfRevision), kvPayload(key)).
+	batch.Queue(k.b.q.sql(put), key, value, micros(o.TTL), k.b.events, cond, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&rev, &told) })
 	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
 		return 0, k.b.fail(ctx, err)
@@ -146,7 +155,7 @@ func (k kv) Put(ctx context.Context, key string, value []byte, opts ...coord.Put
 	if rev == nil {
 		return 0, coord.ErrRevisionMismatch
 	}
-	if o.TTL > 0 {
+	if o.TTL > 0 && o.TTL < sweepEvery {
 		k.b.sweepAt(o.TTL)
 	}
 	return uint64(*rev), nil
@@ -156,12 +165,15 @@ func (k kv) Delete(ctx context.Context, key string, opts ...coord.PutOption) err
 	if err := k.b.ready(); err != nil {
 		return err
 	}
+	if err := checkKey(key); err != nil {
+		return err
+	}
 	o := coord.ApplyPutOptions(opts)
 	batch := &pgx.Batch{}
 	batch.Queue(k.b.q.sql(lockRevision))
 	var existed bool
 	var gone, told int64
-	batch.Queue(k.b.q.sql(del), key, k.b.events, int64(o.IfRevision), kvPayload(key)).
+	batch.Queue(k.b.q.sql(del), key, k.b.events, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&existed, &gone, &told) })
 	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
 		return k.b.fail(ctx, err)
@@ -173,7 +185,7 @@ func (k kv) Delete(ctx context.Context, key string, opts ...coord.PutOption) err
 }
 
 // sweepAt has the sweeper run once d has passed, for a key this node wrote
-// with a TTL of d.
+// with a TTL of d that the sweeper's next round would be late for.
 func (b *Backend) sweepAt(d time.Duration) {
 	time.AfterFunc(d, func() {
 		select {
@@ -199,7 +211,7 @@ SELECT EXISTS (SELECT 1 FROM {kv} WHERE expires_at <= now()),
 		// Only take the revision lock when there is something to delete.
 		batch := &pgx.Batch{}
 		batch.Queue(b.q.sql(lockRevision))
-		batch.Queue(b.q.sql(expire), b.events, maxNotifyKey)
+		batch.Queue(b.q.sql(expire), b.events)
 		if err := b.pool.SendBatch(ctx, batch).Close(); err != nil {
 			return -1, err
 		}
@@ -213,6 +225,10 @@ SELECT EXISTS (SELECT 1 FROM {kv} WHERE expires_at <= now()),
 // watchBatch is how many changes a watcher reads at a time.
 const watchBatch = 500
 
+// watchReadTimeout bounds one read of the history, so a connection that
+// vanished is given up for another.
+const watchReadTimeout = 10 * time.Second
+
 // watcher is one Watch. It reads the history after its cursor whenever a
 // change of a key with its prefix is announced, or after maxWait in case an
 // announcement was lost.
@@ -220,8 +236,6 @@ type watcher struct {
 	b      *Backend
 	prefix string
 	signal chan struct{}
-	done   chan struct{}
-	once   sync.Once
 }
 
 func (w *watcher) wake() {
@@ -231,14 +245,12 @@ func (w *watcher) wake() {
 	}
 }
 
-func (w *watcher) end() { w.once.Do(func() { close(w.done) }) }
-
-// keyChanged wakes the watchers of key; with no key, all of them.
-func (b *Backend) keyChanged(key string, known bool) {
+// keyChanged wakes the watchers of key.
+func (b *Backend) keyChanged(key string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for w := range b.watches {
-		if !known || len(key) >= len(w.prefix) && key[:len(w.prefix)] == w.prefix {
+		if strings.HasPrefix(key, w.prefix) {
 			w.wake()
 		}
 	}
@@ -248,8 +260,15 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 	if err := k.b.ready(); err != nil {
 		return nil, err
 	}
-	w := &watcher{b: k.b, prefix: prefix, signal: make(chan struct{}, 1), done: make(chan struct{})}
+	if err := checkKey(prefix); err != nil {
+		return nil, err
+	}
+	w := &watcher{b: k.b, prefix: prefix, signal: make(chan struct{}, 1)}
 	k.b.mu.Lock()
+	if k.b.state != stateStarted {
+		k.b.mu.Unlock()
+		return nil, coord.ErrClosed
+	}
 	k.b.watches[w] = struct{}{}
 	k.b.mu.Unlock()
 	forget := func() {
@@ -263,9 +282,13 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 		return nil, k.b.fail(ctx, err)
 	}
 	out := make(chan coord.Event)
+	ctx, cancel := context.WithCancel(ctx)
+	unhook := context.AfterFunc(k.b.running, cancel) // Stop ends the watch, too
 	go func() {
 		defer close(out)
 		defer forget()
+		defer cancel()
+		defer unhook()
 		for {
 			events, next, gap, err := w.read(ctx, cursor)
 			switch {
@@ -281,8 +304,6 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 					select {
 					case out <- ev:
 					case <-ctx.Done():
-						return
-					case <-w.done:
 						return
 					}
 				}
@@ -304,9 +325,6 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 			case <-ctx.Done():
 				t.Stop()
 				return
-			case <-w.done:
-				t.Stop()
-				return
 			}
 			t.Stop()
 		}
@@ -319,6 +337,8 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 // been pruned, so changes were missed. Every revision has a row of
 // history until it is pruned, so the oldest row tells.
 func (w *watcher) read(ctx context.Context, cursor int64) (events []coord.Event, next int64, gap bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, watchReadTimeout)
+	defer cancel()
 	rows, err := w.b.pool.Query(ctx, w.b.q.sql(`
 WITH top AS (SELECT kv_revision AS h FROM {meta}),
 	low AS (SELECT min(revision) AS m FROM {history})
@@ -386,7 +406,7 @@ ON CONFLICT (key, window_us) DO UPDATE SET
 	-- A statement that began in an earlier window than the row's counts in the row's.
 	value = CASE WHEN c.window_start >= excluded.window_start THEN c.value + excluded.value ELSE excluded.value END,
 	window_start = greatest(c.window_start, excluded.window_start)
-RETURNING value`), key, delta, micros(window)).Scan(&n)
+RETURNING value`), storedKey(key), delta, micros(window)).Scan(&n)
 	if err != nil {
 		return 0, c.b.fail(ctx, err)
 	}

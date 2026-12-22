@@ -62,7 +62,8 @@
 // connection is down: it catches up when the connection returns. A watcher
 // that falls further behind than the history reaches is closed. Keys with
 // a TTL are deleted, with a delete event, within about a second of their
-// expiry; until then they read as absent.
+// expiry; until then they read as absent. A key is at most 2048 bytes of
+// UTF-8 without NUL (CodeInvalidArgument).
 package coordpg
 
 import (
@@ -74,8 +75,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -134,6 +137,9 @@ func (c *Config) Validate() error {
 	if c.Schema == "" {
 		problems = append(problems, errors.New("schema must not be empty"))
 	}
+	if len(c.Schema) > 63 {
+		problems = append(problems, errors.New("schema must be at most 63 bytes, PostgreSQL's limit for a name"))
+	}
 	if c.Heartbeat <= 0 {
 		problems = append(problems, errors.New("heartbeat must be positive"))
 	}
@@ -160,8 +166,9 @@ const (
 	// newer version of coord-pg than this node's.
 	CodeSchemaNewer = "coord_pg.schema_newer"
 	// CodeInvalidArgument is InvalidArgument: a lease's TTL under 1ms, a
-	// key's TTL below zero, a counter's window under 1µs, or a topic that
-	// isn't valid UTF-8 without NUL bytes.
+	// key's TTL below zero, a counter's window under 1µs, a key-value key
+	// over 2048 bytes, or a topic or key-value key that isn't valid UTF-8
+	// without NUL bytes.
 	CodeInvalidArgument = "coord_pg.invalid_argument"
 	// CodeMessageTooLarge is InvalidArgument: a published message's topic
 	// and base64-encoded data don't fit a NOTIFY payload.
@@ -188,6 +195,13 @@ type Backend struct {
 	events string // the NOTIFY channel of lock and key-value changes
 	lis    *listener
 
+	// running ends when Stop begins, and every wait, watch and observer
+	// with it.
+	running context.Context
+	end     context.CancelFunc
+
+	listenCheck time.Duration // how often an idle listener is checked
+
 	// life serializes Start and Stop. They hold it, not mu, while they
 	// talk to the database, since fail reads the state under mu.
 	life sync.Mutex
@@ -199,8 +213,8 @@ type Backend struct {
 	subs    map[string]map[*subscription]struct{}
 	watches map[*watcher]struct{}
 	stop    context.CancelFunc // ends the background loops
-	loops   sync.WaitGroup
-	sweep   chan struct{} // asks the sweeper to run now
+	loops   sync.WaitGroup     // added to under mu, and not once closed
+	sweep   chan struct{}      // asks the sweeper to run now
 }
 
 type state uint8
@@ -247,7 +261,10 @@ func New(opts ...Option) *Backend {
 		subs:    map[string]map[*subscription]struct{}{},
 		watches: map[*watcher]struct{}{},
 		sweep:   make(chan struct{}, 1),
+
+		listenCheck: 10 * time.Second,
 	}
+	b.running, b.end = context.WithCancel(context.Background())
 	b.cfg.Default()
 	for _, o := range opts {
 		o(b)
@@ -362,11 +379,13 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 		return b.fail(ctx, err)
 	}
 	loops, stop := context.WithCancel(context.WithoutCancel(ctx))
-	b.lis = newListener(b, b.pool.Config().ConnConfig)
+	b.lis = newListener(b, b.pool.Config())
 	if err := b.lis.start(ctx, loops); err != nil {
 		stop()
 		b.lis.wait()
-		_ = b.leave(context.WithoutCancel(ctx))
+		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		_ = b.leave(lctx)
 		return err
 	}
 	b.stop = stop
@@ -380,9 +399,14 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 	return nil
 }
 
+// cleanupTimeout bounds a statement that tidies up after a call that has
+// already failed.
+const cleanupTimeout = 5 * time.Second
+
 // Stop releases every lease the node holds, leaves membership, ends every
-// subscription and watch, and closes the connections the backend opened.
-// Every call after it returns coord.ErrClosed.
+// wait, subscription, watch and observer, and closes the connections the
+// backend opened. Every call after it returns coord.ErrClosed. If ctx ends
+// first, what is left is released by its expiry in the database.
 func (b *Backend) Stop(ctx context.Context) error {
 	b.life.Lock()
 	defer b.life.Unlock()
@@ -404,29 +428,36 @@ func (b *Backend) Stop(ctx context.Context) error {
 		}
 	}
 	b.mu.Unlock()
+	b.end()
 
 	var problems []error
 	for _, l := range held {
-		if err := l.release(ctx); err != nil {
+		if err := l.Release(ctx); err != nil {
 			problems = append(problems, err)
 		}
-	}
-	if err := b.leave(ctx); err != nil {
-		problems = append(problems, err)
-	}
-	for _, s := range subs {
-		_ = s.Close()
 	}
 	b.stop()
 	b.lis.wait()
 	b.loops.Wait()
-	b.mu.Lock()
-	for w := range b.watches {
-		w.end()
+	// Only once the heartbeats have ended, or one could join again.
+	if err := b.leave(ctx); err != nil {
+		problems = append(problems, classify(ctx, err))
 	}
-	b.mu.Unlock()
+	for _, s := range subs {
+		_ = s.Close()
+	}
 	if b.ownPool {
-		b.pool.Close()
+		// Close waits for the calls still using a connection.
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			b.pool.Close()
+		}()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+			problems = append(problems, fmt.Errorf("coordpg: closing the pool: %w", ctx.Err()))
+		}
 	}
 	return errors.Join(problems...)
 }
@@ -457,14 +488,19 @@ func (b *Backend) closed() bool {
 // ended, coord.ErrClosed if the backend has stopped, and otherwise
 // CodeUnavailable.
 func (b *Backend) fail(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() == nil && b.closed() {
+		return coord.ErrClosed
+	}
+	return classify(ctx, err)
+}
+
+// classify is fail for a call that Stop itself makes.
+func classify(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
-	}
-	if b.closed() {
-		return coord.ErrClosed
 	}
 	var e *errs.Error
 	if errors.As(err, &e) {
@@ -509,6 +545,24 @@ func (b *Backend) wakeAll() {
 	for w := range b.watches {
 		w.wake()
 	}
+}
+
+// maxKey is the longest key stored as it is. An index entry of PostgreSQL's
+// holds about 2700 bytes.
+const maxKey = 2048
+
+// validText reports whether PostgreSQL can store s as text.
+func validText(s string) bool { return utf8.ValidString(s) && !strings.ContainsRune(s, 0) }
+
+// storedKey is how a lock's or a counter's key is stored: as it is, or by
+// its hash when PostgreSQL can't hold it. These keys are never read back,
+// and may come from a caller, as a rate limit's does, so none is refused.
+func storedKey(key string) string {
+	if len(key) <= maxKey && validText(key) {
+		return key
+	}
+	s := sha256.Sum256([]byte(key))
+	return "sha256:" + hex.EncodeToString(s[:])
 }
 
 // keyHash names a lock key in notifications, whatever its length.
