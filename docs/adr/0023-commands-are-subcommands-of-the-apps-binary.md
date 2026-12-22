@@ -1,6 +1,6 @@
-# 0500. Run commands as subcommands of the app's own binary
+# 0023. Run commands as subcommands of the app's own binary
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

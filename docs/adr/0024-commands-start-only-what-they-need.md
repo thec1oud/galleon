@@ -1,11 +1,11 @@
-# 0501. Start only what a command needs, and act on nothing at boot
+# 0024. Start only what a command needs, and act on nothing at boot
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context
 
-`migrate status`, `plan` and `apply` (0500) need the app's migrators built,
+`migrate status`, `plan` and `apply` (0023) need the app's migrators built,
 which means their providers started: a migrator over Postgres takes a
 started `*pg.Manager`. `App.Start` would do that, but it also acts on the
 policy's boot mode, so a deploy configured with `mode: apply` would apply

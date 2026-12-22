@@ -15,7 +15,7 @@ The repository is a [Go workspace](https://go.dev/ref/mod#workspaces). Each modu
 | `github.com/thec1oud/galleon/site` | `/site` | This site, and the Go samples its pages show |
 | `github.com/thec1oud/galleon/adapters/dpg` | `/adapters/dpg` | The migration adapter for DPG. It builds only against a local DPG checkout, so it isn't in `go.work` or CI yet. |
 
-Modules still to come: `coord-pg`, `jobs`, `web`, `realtime`, `http3`, the other `adapters/*`, and `cmd/galleon`, a CLI for development tooling that forwards `galleon migrate` to the app's own binary ([0500](/docs/decisions/0500-commands-are-subcommands-of-the-apps-binary)).
+Modules still to come: `coord-pg`, `jobs`, `web`, `realtime`, `http3`, the other `adapters/*`, and `cmd/galleon`, a CLI for development tooling that forwards `galleon migrate` to the app's own binary ([0023](/docs/decisions/0023-commands-are-subcommands-of-the-apps-binary)).
 
 ## Packages of the core module
 

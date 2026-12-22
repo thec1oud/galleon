@@ -25,7 +25,7 @@ order: 3
 `)
 	b.WriteString(generated)
 	b.WriteString("# Command line\n\n")
-	b.WriteString("An app whose `main` hands its arguments to [`cli.Main`](https://pkg.go.dev/github.com/thec1oud/galleon/cli#Main) runs these commands, as `<app> <command>`, where `<app>` is its binary. Without a command, it serves. Each command builds the app as `main` configures it, so it reads the same config file and environment, and its migrators and policy are the ones the app boots with ([0500](/docs/decisions/0500-commands-are-subcommands-of-the-apps-binary)).\n\n")
+	b.WriteString("An app whose `main` hands its arguments to [`cli.Main`](https://pkg.go.dev/github.com/thec1oud/galleon/cli#Main) runs these commands, as `<app> <command>`, where `<app>` is its binary. Without a command, it serves. Each command builds the app as `main` configures it, so it reads the same config file and environment, and its migrators and policy are the ones the app boots with ([0023](/docs/decisions/0023-commands-are-subcommands-of-the-apps-binary)).\n\n")
 	b.WriteString("```go\nfunc main() {\n\tos.Exit(cli.Main(context.Background(), os.Args[1:], options()...))\n}\n```\n\n")
 	b.WriteString("Reports go to stdout, and errors and usage to stderr. The app's logs go wherever its logger writes them, stderr by default. `<app> help` lists the commands, and `<app> help <command>`, or `-h` after a command, prints its flags and exit codes.\n\n")
 	b.WriteString("## Exit codes\n\n| Code | Meaning |\n|---|---|\n")
