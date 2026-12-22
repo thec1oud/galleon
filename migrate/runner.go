@@ -258,7 +258,7 @@ func (r *Runner) Plan(ctx context.Context, offline bool) []PlanReport {
 		rep.AheadTolerated = err == nil && st.State == Ahead && r.policy.TolerateAhead
 		rep.Unplanned = unplanned(pl, pending)
 		rep.Refused = r.stateRefusal(m.Name(), st, err)
-		if rep.Refused == nil {
+		if rep.Refused == nil && !rep.AheadTolerated {
 			rep.Refused = r.policy.check(m.Name(), pl, pending, rep.StatusErr)
 		}
 		out = append(out, rep)

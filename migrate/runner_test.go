@@ -880,6 +880,16 @@ func TestAPlanIsRefusedWhereApplyWouldRefuseTheDatabasesState(t *testing.T) {
 	} else if err := migrate.WritePlans(&b, plans); err != nil || !strings.Contains(b.String(), "apply runs nothing") {
 		t.Errorf("a plan apply won't run doesn't say so: %q, %v", b.String(), err)
 	}
+	// Apply judges nothing it won't run, so neither does the plan.
+	tolerant.MaxRisk, tolerant.AllowUnknown = migrate.Safe, false
+	tolerant.Approved = map[string]string{"schema": "0123abcd"}
+	risky := planner{&fake{db: newDB(), name: "schema", steps: []migrate.StepInfo{{ID: "1", Risk: migrate.Destructive}}, state: migrate.Ahead}}
+	if plans := newRunner(t, newLocker(), tolerant, risky).Plan(context.Background(), false); plans[0].Refused != nil {
+		t.Errorf("refused a plan apply wouldn't run: %v", plans[0].Refused)
+	}
+	if reps, err := newRunner(t, newLocker(), tolerant, risky).Apply(context.Background()); err != nil || reps[0].Outcome != migrate.AheadTolerated {
+		t.Errorf("apply: %+v, %v", reps, err)
+	}
 }
 
 func TestWriteApplyPrintsTheResultsDetail(t *testing.T) {
