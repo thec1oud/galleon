@@ -38,41 +38,56 @@ type jwk struct {
 }
 
 // parseKeySet parses a JWK set, keeping the keys that can verify a
-// signature: it skips encryption keys and keys of a type or curve it doesn't
-// support, and fails on a signing key that is malformed or too weak, and on
-// a set with no usable key.
-func parseKeySet(data []byte) ([]key, error) {
+// signature. It skips encryption keys and keys of a type, curve or algorithm
+// it doesn't support, and returns why it left out each signing key that is
+// malformed or too weak, so that one bad key doesn't cost the others. It
+// fails on a set with no usable key.
+func parseKeySet(data []byte) (keys []key, unusable []error, err error) {
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
 	if err := json.Unmarshal(data, &set); err != nil {
-		return nil, fmt.Errorf("the JWK set isn't valid JSON: %w", err)
+		return nil, nil, fmt.Errorf("the JWK set isn't valid JSON: %w", err)
 	}
-	var keys []key
 	for i, raw := range set.Keys {
 		var j jwk
 		if err := json.Unmarshal(raw, &j); err != nil {
-			return nil, fmt.Errorf("key %d: %w", i, err)
+			unusable = append(unusable, fmt.Errorf("key %d: %w", i, err))
+			continue
 		}
 		if (j.Use != "" && j.Use != "sig") || (len(j.KeyOps) > 0 && !slices.Contains(j.KeyOps, "verify")) {
 			continue // not for verifying signatures
+		}
+		if _, known := algorithms[j.Alg]; j.Alg != "" && !known {
+			continue // such as RSA-OAEP, for encryption
 		}
 		pub, err := j.publicKey()
 		if errors.Is(err, errUnknownKeyType) {
 			continue
 		}
-		if err != nil {
-			return nil, fmt.Errorf("key %d (kid %q): %w", i, j.Kid, err)
+		if err == nil && j.Alg != "" && !compatible(j.Alg, pub) {
+			err = fmt.Errorf("its alg %q doesn't suit a %s key", j.Alg, j.Kty)
 		}
-		if j.Alg != "" && !compatible(j.Alg, pub) {
-			return nil, fmt.Errorf("key %d (kid %q): its alg %q doesn't suit a %s key", i, j.Kid, j.Alg, j.Kty)
+		if err != nil {
+			unusable = append(unusable, fmt.Errorf("key %d (kid %q): %w", i, j.Kid, err))
+			continue
 		}
 		keys = append(keys, key{kid: j.Kid, alg: j.Alg, pub: pub})
 	}
 	if len(keys) == 0 {
-		return nil, errors.New("the JWK set has no key for verifying signatures")
+		return nil, nil, errors.Join(append([]error{errors.New("the JWK set has no key for verifying signatures")}, unusable...)...)
 	}
-	return keys, nil
+	return keys, unusable, nil
+}
+
+// parseConfiguredKeySet parses a JWK set from the config, where an unusable
+// key is a mistake to fix, so it fails on any.
+func parseConfiguredKeySet(data []byte) ([]key, error) {
+	keys, unusable, err := parseKeySet(data)
+	if err != nil {
+		return nil, err
+	}
+	return keys, errors.Join(unusable...)
 }
 
 var errUnknownKeyType = errors.New("unknown key type")

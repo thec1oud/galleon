@@ -277,16 +277,29 @@ type idp struct {
 	jwks     string
 	fetches  atomic.Int32
 	failJWKS atomic.Bool
+	hold     chan struct{} // if set, /keys waits for it to close
+	path     atomic.Value  // where the key set is, "/keys" at first
 }
 
 func newIDP(t *testing.T, ss ...signer) *idp {
 	p := &idp{jwks: keySet(ss...)}
+	p.path.Store("/keys")
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"issuer": %q, "jwks_uri": %q}`, p.srv.URL, p.srv.URL+"/keys")
+		fmt.Fprintf(w, `{"issuer": %q, "jwks_uri": %q}`, p.srv.URL, p.srv.URL+p.path.Load().(string))
 	})
-	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /{path}", func(w http.ResponseWriter, r *http.Request) {
+		if "/"+r.PathValue("path") != p.path.Load() {
+			http.NotFound(w, r)
+			return
+		}
 		p.fetches.Add(1)
+		p.mu.Lock()
+		hold := p.hold
+		p.mu.Unlock()
+		if hold != nil {
+			<-hold
+		}
 		if p.failJWKS.Load() {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
@@ -457,5 +470,133 @@ func TestBearerReadsTheJWTSection(t *testing.T) {
 		galleon.Modules(security.Module(jwt.Bearer(), security.Decide(&security.RoleTable{}))))
 	if err == nil || !strings.Contains(err.Error(), `config section "jwt" is invalid: issuer must be set`) {
 		t.Fatalf("without the section: %v", err)
+	}
+}
+
+func (p *idp) token(t *testing.T, s signer) *op.Request {
+	return bearer(s.sign(t, nil, claims(map[string]any{"iss": p.srv.URL})))
+}
+
+// A client that sends a token with an unknown key and disconnects doesn't
+// cost the requests after it the new key.
+func TestAnAbandonedFetchStillLoadsTheKeys(t *testing.T) {
+	rs, _, _, _, rotated := keys(t)
+	p := newIDP(t, rs)
+	a := startAuth(t, p)
+	hold := make(chan struct{})
+	p.mu.Lock()
+	p.hold = hold
+	p.mu.Unlock()
+	p.rotate(rs, rotated)
+	before := p.fetches.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	gone := make(chan error, 1)
+	req := p.token(t, signer{"nope", "ES256", ecKey})
+	go func() { _, err := a.Authenticate(ctx, req); gone <- err }()
+	for p.fetches.Load() == before {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-gone; err == nil || errs.From(err).Kind == errs.Unauthenticated {
+		t.Fatalf("the abandoned request: %v", err)
+	}
+	close(hold)
+	if _, err := a.Authenticate(context.Background(), p.token(t, rotated)); err != nil || p.fetches.Load()-before != 1 {
+		t.Fatalf("the new key: %v, after %d fetches", err, p.fetches.Load()-before)
+	}
+}
+
+func TestTheIssuerReusesAKidOrOmitsIt(t *testing.T) {
+	rs, _, es, _, _ := keys(t)
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kid := range []string{"", es.kid} {
+		old, renewed := signer{kid, "ES256", es.priv}, signer{kid, "ES256", other}
+		p := newIDP(t, rs, old)
+		a := startAuth(t, p)
+		if _, err := a.Authenticate(context.Background(), p.token(t, old)); err != nil {
+			t.Fatal(err)
+		}
+		p.rotate(rs, renewed)
+		if _, err := a.Authenticate(context.Background(), p.token(t, renewed)); err != nil {
+			t.Errorf("kid %q: the renewed key: %v", kid, err)
+		}
+		if _, err := a.Authenticate(context.Background(), p.token(t, old)); errs.From(err).Code != security.CodeInvalidCredentials {
+			t.Errorf("kid %q: the old key still verifies: %v", kid, err)
+		}
+	}
+}
+
+func TestTheIssuerMovesItsKeySet(t *testing.T) {
+	rs, _, _, _, rotated := keys(t)
+	p := newIDP(t, rs)
+	a := startAuth(t, p)
+	p.path.Store("/moved")
+	p.rotate(rotated)
+	if _, err := a.Authenticate(context.Background(), p.token(t, rotated)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOneBadKeyDoesntCostTheOthers(t *testing.T) {
+	rs, _, _, _, _ := keys(t)
+	weak, _ := rsa.GenerateKey(rand.Reader, 1024)
+	enc := rs.jwk()
+	enc["kid"], enc["alg"] = "enc", "RSA-OAEP"
+	delete(enc, "use")
+	set, _ := json.Marshal(map[string]any{"keys": []any{enc, signer{"weak", "RS256", weak}.jwk(), map[string]any{"kty": "EC", "crv": "P-256"}, 7, rs.jwk()}})
+	p := newIDP(t)
+	p.mu.Lock()
+	p.jwks = string(set)
+	p.mu.Unlock()
+	a := startAuth(t, p)
+	if _, err := a.Authenticate(context.Background(), p.token(t, rs)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(context.Background(), p.token(t, signer{"weak", "RS256", weak})); errs.From(err).Code != security.CodeInvalidCredentials {
+		t.Fatalf("a weak key: %v", err)
+	}
+	// In the config, a weak key is a mistake to fix, but an encryption key
+	// isn't.
+	onlyEnc, _ := json.Marshal(map[string]any{"keys": []any{enc, rs.jwk()}})
+	if _, err := jwt.New(jwt.Config{Issuer: issuer, Audience: []string{"api"}, JWKS: string(onlyEnc)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKeysArentFetchedThroughAnInsecureRedirect(t *testing.T) {
+	rs, _, _, _, _ := keys(t)
+	insecure := newIDP(t, rs)
+	secure := httptest.NewTLSServer(http.RedirectHandler(insecure.srv.URL+"/keys", http.StatusFound))
+	t.Cleanup(secure.Close)
+	a, err := jwt.New(jwt.Config{Issuer: issuer, Audience: []string{"api"}, JWKSURL: secure.URL}, jwt.WithHTTPClient(secure.Client()), jwt.WithClock(clock.NewFake(now)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(context.Background(), bearer(rs.sign(t, nil, claims(nil)))); errs.From(err).Kind != errs.Unavailable || insecure.fetches.Load() != 0 {
+		t.Fatalf("%v, %d insecure fetches", err, insecure.fetches.Load())
+	}
+}
+
+func TestAnAuthenticatorRestarts(t *testing.T) {
+	rs, _, _, _, rotated := keys(t)
+	p := newIDP(t, rs)
+	a := startAuth(t, p)
+	for range 2 {
+		if err := a.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.rotate(rotated)
+	if err := a.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(context.Background(), p.token(t, rotated)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Stop(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

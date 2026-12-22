@@ -158,7 +158,7 @@ func (s *Store) Create(ctx context.Context, in *CreateIn) (*Note, error) {
 
 ## Filter a list
 
-A list shows only what the caller may read. `CanEach` asks about every note in one batch, and caches each answer for the rest of the call:
+A list shows only what the caller may read. `CanEach` asks about every note in one batch:
 
 ```go file=examples/guides/protect/notes.go#list title="notes.go"
 // List returns the notes the caller may read, asking about them in one

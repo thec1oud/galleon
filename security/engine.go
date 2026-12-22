@@ -28,12 +28,13 @@ type engine struct {
 	started     []any // the parts, for Start and Stop
 }
 
-// Start starts the parts that hold resources, such as a key cache.
+// Start starts the parts that hold resources, such as a key cache. If one
+// fails, it stops those already started.
 func (e *engine) Start(ctx context.Context) error {
 	for i, p := range e.started {
 		if s, ok := p.(interface{ Start(context.Context) error }); ok && !e.seen(i) {
 			if err := s.Start(ctx); err != nil {
-				return fmt.Errorf("security: starting %T: %w", p, err)
+				return errors.Join(fmt.Errorf("security: starting %T: %w", p, err), e.stopFirst(ctx, i))
 			}
 		}
 	}
@@ -41,9 +42,12 @@ func (e *engine) Start(ctx context.Context) error {
 }
 
 // Stop stops them, in reverse order.
-func (e *engine) Stop(ctx context.Context) error {
+func (e *engine) Stop(ctx context.Context) error { return e.stopFirst(ctx, len(e.started)) }
+
+// stopFirst stops the first n parts, in reverse order.
+func (e *engine) stopFirst(ctx context.Context, n int) error {
 	var errs []error
-	for i := len(e.started) - 1; i >= 0; i-- {
+	for i := n - 1; i >= 0; i-- {
 		if s, ok := e.started[i].(interface{ Stop(context.Context) error }); ok && !e.seen(i) {
 			if err := s.Stop(ctx); err != nil {
 				errs = append(errs, fmt.Errorf("security: stopping %T: %w", e.started[i], err))
@@ -126,7 +130,7 @@ func (m *module) prepareAuthenticate(d *op.Descriptor) (op.Interceptor, error) {
 				}
 				st.principal = p
 			}
-			return next(context.WithValue(ctx, stateKey{}, st), call)
+			return next(withState(ctx, st), call)
 		}
 	}, nil
 }
@@ -319,7 +323,7 @@ func (in *inputs) Get(ctx context.Context, name string) (Attributes, error) {
 	}
 	a, err := in.e.providers[name].Provide(ctx, in.p, in.r)
 	if err != nil {
-		return Attributes{}, fmt.Errorf("security: context provider %q: %w", name, err)
+		return Attributes{}, &providerError{name: name, err: err}
 	}
 	if in.done == nil {
 		in.done = map[string]Attributes{}
@@ -327,3 +331,18 @@ func (in *inputs) Get(ctx context.Context, name string) (Attributes, error) {
 	in.done[name] = a
 	return a, nil
 }
+
+// providerError is a context provider's failure. It doesn't unwrap to an
+// errs.Error, so a resolver that returns it fails the call as Unavailable
+// rather than sending the caller the error of a service it never called;
+// errors.Is still finds the cause.
+type providerError struct {
+	name string
+	err  error
+}
+
+func (e *providerError) Error() string {
+	return fmt.Sprintf("security: context provider %q: %v", e.name, e.err)
+}
+
+func (e *providerError) Is(target error) bool { return errors.Is(e.err, target) }

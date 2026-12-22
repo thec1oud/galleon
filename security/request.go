@@ -11,7 +11,8 @@ import (
 
 // state is what the security stages know of one call. The principal and
 // context are set before the handler runs and never change after; the
-// decision cache may be used from goroutines the handler starts.
+// decision cache and the response's challenges may be used from goroutines
+// the handler starts.
 type state struct {
 	e         *engine
 	call      *op.Call
@@ -20,7 +21,7 @@ type state struct {
 	scheme    string // the scheme that authenticated it, if one did
 	context   OperatingContext
 
-	mu    sync.Mutex
+	mu    sync.Mutex // guards cache, and adding challenges to the response
 	cache map[cacheKey]Decision
 }
 
@@ -39,25 +40,46 @@ func stateFrom(ctx context.Context) *state {
 	return st
 }
 
-// inherited returns the principal a call made in process carries over: the
-// principal of the call ctx belongs to, or one set with WithPrincipal.
+// inherited returns the principal a call made in process with ctx runs as:
+// the one set with WithPrincipal since the call ctx belongs to began, or
+// else that call's. It returns nil if there is neither.
 func inherited(ctx context.Context) Principal {
+	if p, _ := ctx.Value(principalKey{}).(Principal); p != nil {
+		return p
+	}
 	if st := stateFrom(ctx); st != nil {
 		return st.principal
 	}
-	p, _ := ctx.Value(principalKey{}).(Principal)
-	return p
+	return nil
+}
+
+// withState returns the context of the call st describes. It hides a
+// principal set with WithPrincipal outside the call, which must not reach
+// the calls made from it.
+func withState(ctx context.Context, st *state) context.Context {
+	if ctx.Value(principalKey{}) != nil {
+		ctx = context.WithValue(ctx, principalKey{}, nil)
+	}
+	return context.WithValue(ctx, stateKey{}, st)
 }
 
 // WithPrincipal returns a context carrying p, for calls made in process, as
 // galleon.Operations.Call makes them: such a call runs as p, and is
-// authorized as p, instead of authenticating a request. A call made in
-// process from within another call runs as that call's principal without
-// it. Calls that arrive over a network, over HTTP or RPC, never use it: only
+// authorized as p, instead of authenticating a request. A nil p is the
+// anonymous principal. Without it, a call made in process from within
+// another call runs as that call's principal.
+//
+// It affects only the calls made with the context. Within a call, Caller,
+// Can, Require and CanEach still answer for the call itself.
+//
+// Calls that arrive over a network, over HTTP or RPC, never use it: only
 // their own credentials count. Calls made in process aren't subject to the
 // schemes an operation names, which restrict how a request presents
 // credentials.
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	if isNil(p) {
+		p = Anonymous()
+	}
 	return context.WithValue(ctx, principalKey{}, p)
 }
 
@@ -65,6 +87,9 @@ func WithPrincipal(ctx context.Context, p Principal) context.Context {
 // the security module serves, it returns the principal set with
 // WithPrincipal, or the anonymous one. It never returns nil.
 func Caller(ctx context.Context) Principal {
+	if st := stateFrom(ctx); st != nil {
+		return st.principal
+	}
 	if p := inherited(ctx); p != nil {
 		return p
 	}
@@ -206,6 +231,8 @@ func (st *state) challenge(i int) {
 	if c == "" || st.call.Response == nil || st.call.Response.Header == nil {
 		return
 	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	h := st.call.Response.Header
 	for _, v := range h.Values("WWW-Authenticate") {
 		if v == c {

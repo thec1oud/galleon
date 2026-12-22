@@ -31,8 +31,9 @@ membership, and only the engine knows when its policies change.
 
 - Handlers can check freely without paying for repeats, and a list can be
   checked in one batch.
-- A change of policy takes effect from the next call, never midway through
-  one that already decided.
+- A change of policy takes full effect from the next call. Within a call, a
+  question already answered and cached keeps its answer; one that isn't
+  cached sees the change.
 - Apps with a remote decider pay one round trip per distinct question per
   call. Making that cheaper is the engine's job, not Galleon's.
 

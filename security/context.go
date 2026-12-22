@@ -2,6 +2,7 @@ package security
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/thec1oud/galleon/op"
@@ -93,7 +94,8 @@ type Inputs interface {
 	Names() []string
 	// Get returns the attributes of the provider named name, evaluating it
 	// on first use. Asking for a provider the operation doesn't name is an
-	// error.
+	// error. A provider's failure, returned from Resolve, fails the call as
+	// Unavailable, whatever kind of error the provider returned.
 	Get(ctx context.Context, name string) (Attributes, error)
 }
 
@@ -153,6 +155,14 @@ func ownContext(ctx context.Context, p Principal, in Inputs) (OperatingContext, 
 type ClaimResolver struct {
 	Domain string // the domain of the context, such as "org"
 	Claim  string // the claim holding its ID, such as "org_id"
+}
+
+// Validate checks that both fields are set.
+func (c ClaimResolver) Validate() error {
+	if c.Domain == "" || c.Claim == "" {
+		return errors.New("a ClaimResolver needs a Domain and a Claim")
+	}
+	return nil
 }
 
 func (c ClaimResolver) Resolve(ctx context.Context, p Principal, _ *op.Request, in Inputs) (OperatingContext, error) {

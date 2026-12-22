@@ -335,6 +335,9 @@ func securityNeeds(d *op.Descriptor) []securityNeed {
 	if len(sec.Schemes) > 0 {
 		needs = append(needs, securityNeed{op.StageAuthenticate, "restricts authentication schemes"})
 	}
+	if len(sec.Inputs) > 0 {
+		needs = append(needs, securityNeed{op.StageResolveContext, "names context inputs"})
+	}
 	if len(sec.Contexts) > 0 {
 		needs = append(needs,
 			securityNeed{op.StageResolveContext, "accepts only some operating contexts"},
@@ -353,6 +356,7 @@ func (a *App) prepareStages(o registeredOp, d *op.Descriptor, kernel map[op.Stag
 		stages[s] = i
 	}
 	ok := true
+	failed := map[op.Stage]bool{}
 	for s := op.StageRoute; s <= op.StageEncode; s++ {
 		impl, has := a.stageImpls[s]
 		if !has {
@@ -361,7 +365,7 @@ func (a *App) prepareStages(o registeredOp, d *op.Descriptor, kernel map[op.Stag
 		i, err := impl.prepare(d)
 		if err != nil {
 			a.bootErrs = append(a.bootErrs, fmt.Errorf("module %q (%s): operation %q: the %v stage of module %q: %w", o.module, o.site, d.ID, s, impl.module, err))
-			ok = false
+			ok, failed[s] = false, true
 			continue
 		}
 		if i != nil {
@@ -369,7 +373,7 @@ func (a *App) prepareStages(o registeredOp, d *op.Descriptor, kernel map[op.Stag
 		}
 	}
 	for _, n := range securityNeeds(d) {
-		if impl, has := a.stageImpls[n.stage]; has && stages[n.stage] == nil {
+		if impl, has := a.stageImpls[n.stage]; has && stages[n.stage] == nil && !failed[n.stage] {
 			a.bootErrs = append(a.bootErrs, fmt.Errorf("module %q (%s): operation %q %s, but module %q (%s) leaves the %v stage out of its pipeline", o.module, o.site, d.ID, n.why, impl.module, impl.site, n.stage))
 			ok = false
 		}

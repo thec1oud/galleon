@@ -17,8 +17,10 @@ that arrived over the network.
 
 - A call made in process, whose request's transport is `local` (as
   `Operations.Call` makes it) or `job`, runs as the principal of the call it
-  was made from, or the one set with `security.WithPrincipal`. It is still
-  authorized as that principal at every stage.
+  was made from, or the one set with `security.WithPrincipal` for it, which
+  wins. It is still authorized as that principal at every stage.
+- `security.WithPrincipal` affects only the calls made with the context it
+  returns, never the call it is used in.
 - A call that arrives over a network, over HTTP or RPC, **always**
   authenticates its own request. A principal in its context is ignored.
 - Calls made in process aren't subject to an operation's `Schemes`, which
