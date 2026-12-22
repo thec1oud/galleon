@@ -322,7 +322,7 @@ func (l *lease) Renew(ctx context.Context) error {
 		return err
 	}
 	start := time.Now()
-	tag, err := l.b.pool.Exec(ctx, l.b.q.sql(renew), l.stored, l.holder, micros(l.ttl))
+	tag, err := l.b.vital.Exec(ctx, l.b.q.sql(renew), l.stored, l.holder, micros(l.ttl))
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err != nil {
@@ -366,7 +366,7 @@ func (l *lease) Release(ctx context.Context) error {
 // free frees the row, if this lease holds it, and reports whether it did.
 func (l *lease) free(ctx context.Context) (bool, error) {
 	var n int64
-	err := l.b.pool.QueryRow(ctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
+	err := l.b.vital.QueryRow(ctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
 	if err == nil {
 		l.mu.Lock()
 		l.freed = true

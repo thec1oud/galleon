@@ -101,7 +101,7 @@ const Section = "coord_pg"
 type Config struct {
 	// DSN is the database to coordinate through, when the backend isn't
 	// given a pool with UsePool. Its pool_max_conns parameter sizes the
-	// pool the backend opens, and must be at least 2.
+	// pool the backend opens, beside the few connections it keeps for itself.
 	DSN string `json:"dsn" secret:"true"`
 	// Schema holds the backend's tables, and is created at start if it
 	// doesn't exist. Every node of a cluster must name the same one; two
@@ -169,21 +169,12 @@ func (c *Config) Validate() error {
 	return errors.Join(problems...)
 }
 
-// minConns is one connection for what may queue in the database, and one for
-// renewing leases and membership meanwhile.
-const minConns = 2
-
-var errPoolSize = fmt.Errorf("the pool needs at least %d connections (pool_max_conns)", minConns)
-
 // pool parses the DSN. pgx masks a password in its message only on a
 // best-effort basis for malformed input, so none of it is repeated.
 func (c *Config) pool() (*pgxpool.Config, error) {
 	pc, err := pgxpool.ParseConfig(c.DSN)
 	if err != nil {
 		return nil, errors.New("dsn can't be parsed: check its syntax")
-	}
-	if pc.MaxConns < minConns {
-		return nil, errPoolSize
 	}
 	// Whatever the database defaults to. A startup parameter would be
 	// refused by some connection poolers.
@@ -230,7 +221,11 @@ type Backend struct {
 	cfgGiven bool // set by WithConfig
 	pool     *pgxpool.Pool
 	ownPool  bool // the backend opened pool, and closes it
-	log      *slog.Logger
+	// vital is a small pool of the backend's own, with pool's settings, for
+	// what keeps leases and membership alive. Calls that wait in the
+	// database, or a flood of them, can take all of pool.
+	vital *pgxpool.Pool
+	log   *slog.Logger
 
 	// Set by Start; read-only after.
 	epoch  string
@@ -259,12 +254,6 @@ type Backend struct {
 	loops   sync.WaitGroup     // the loops, and the calls Stop waits for; see begin
 	sweep   chan struct{}      // asks the sweeper to run now
 
-	// writes has a slot for each key-value write that may hold one of the
-	// pool's connections, and counts one for each count. They can queue for
-	// a row, and must leave connections for renewing leases and membership,
-	// so in a small pool they share one.
-	writes, counts chan struct{}
-
 	tallyMu sync.Mutex // taken before mu
 	tallies map[tallyKey]*tally
 }
@@ -281,10 +270,10 @@ const (
 type Option func(*Backend)
 
 // UsePool coordinates through pool, which the caller keeps and closes after
-// the backend stops. The backend also opens one connection of its own, with
-// pool's settings, to listen on. The pool's connections must default to read
-// committed isolation, as PostgreSQL's do (CodeIsolation), and it must have at
-// least 2.
+// the backend stops. The backend also opens up to three connections of its
+// own, with pool's settings: one to listen on, and two for what keeps leases
+// and membership alive. The pool's connections must default to read committed
+// isolation, as PostgreSQL's do (CodeIsolation).
 func UsePool(pool *pgxpool.Pool) Option { return func(b *Backend) { b.pool = pool } }
 
 // WithNodeID overrides the generated node ID.
@@ -429,9 +418,6 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 			b.pool, b.ownPool = nil, false
 		}
 	}()
-	if b.pool.Config().MaxConns < minConns {
-		return fmt.Errorf("coordpg: %w", errPoolSize)
-	}
 	var isolation string
 	if err := b.pool.QueryRow(ctx, `SELECT current_setting('default_transaction_isolation')`).Scan(&isolation); err != nil {
 		return b.fail(ctx, err)
@@ -441,12 +427,16 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 		return errs.New(errs.FailedPrecondition, CodeIsolation,
 			fmt.Sprintf("the coordination backend's pool defaults to %s isolation: it needs read committed", isolation))
 	}
-	conns := int(b.pool.Config().MaxConns)
-	b.writes = make(chan struct{}, max(1, conns/4))
-	b.counts = b.writes
-	if conns >= 4 {
-		b.counts = make(chan struct{}, conns/2)
+	vital := b.pool.Config()
+	vital.MaxConns, vital.MinConns, vital.MinIdleConns = vitalConns, 0, 0
+	if b.vital, err = pgxpool.NewWithConfig(ctx, vital); err != nil {
+		return b.fail(ctx, err)
 	}
+	defer func() {
+		if err != nil {
+			b.vital.Close()
+		}
+	}()
 	b.q = newQueries(b.cfg.Schema)
 	b.events = channelName(b.cfg.Schema, "e", "")
 	if b.epoch, err = b.install(ctx); err != nil {
@@ -476,9 +466,8 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 	return nil
 }
 
-// callTimeout bounds a write or a message whose caller gives no deadline, so
-// that one on a connection that vanished is given up.
-const callTimeout = 10 * time.Second
+// vitalConns is two, so that one that vanished doesn't hold up the rest.
+const vitalConns = 2
 
 // cleanupTimeout bounds a statement that tidies up after a call that has
 // already failed.
@@ -534,11 +523,15 @@ func (b *Backend) Stop(ctx context.Context) error {
 	for _, s := range subs {
 		_ = s.Close()
 	}
-	if b.ownPool {
-		// Close waits for the calls still using a connection.
-		if err := within(ctx, b.pool.Close); err != nil {
-			problems = append(problems, fmt.Errorf("coordpg: closing the pool: %w", err))
+	// Close waits for the calls still using a connection.
+	err := within(ctx, func() {
+		b.vital.Close()
+		if b.ownPool {
+			b.pool.Close()
 		}
+	})
+	if err != nil {
+		problems = append(problems, fmt.Errorf("coordpg: closing the pool: %w", err))
 	}
 	return errors.Join(problems...)
 }
@@ -566,19 +559,6 @@ func releaseAll(ctx context.Context, leases []*lease) []error {
 	}
 	wg.Wait()
 	return problems
-}
-
-// slot waits for one of slots, which the caller gives back by receiving
-// from it.
-func (b *Backend) slot(ctx context.Context, slots chan struct{}) error {
-	select {
-	case slots <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-b.running.Done():
-		return coord.ErrClosed
-	}
 }
 
 // within runs f, which goes on in the background if ctx ends first.

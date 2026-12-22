@@ -168,7 +168,7 @@ func (k kv) Put(ctx context.Context, key string, value []byte, opts ...coord.Put
 	var told int64
 	batch.Queue(k.b.q.sql(put), key, value, micros(o.TTL), k.b.events, cond, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&rev, &told) })
-	if err := k.b.write(ctx, batch); err != nil {
+	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
 		return 0, k.b.fail(ctx, err)
 	}
 	if rev == nil {
@@ -194,24 +194,13 @@ func (k kv) Delete(ctx context.Context, key string, opts ...coord.PutOption) err
 	var gone, told int64
 	batch.Queue(k.b.q.sql(del), key, k.b.events, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&existed, &gone, &told) })
-	if err := k.b.write(ctx, batch); err != nil {
+	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
 		return k.b.fail(ctx, err)
 	}
 	if o.IfRevision != 0 && gone == 0 {
 		return coord.ErrRevisionMismatch
 	}
 	return nil
-}
-
-// write sends a write once it has one of the slots for them.
-func (b *Backend) write(ctx context.Context, batch *pgx.Batch) error {
-	if err := b.slot(ctx, b.writes); err != nil {
-		return err
-	}
-	defer func() { <-b.writes }()
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	return b.pool.SendBatch(ctx, batch).Close()
 }
 
 // sweepAt has the sweeper run once d has passed, for a key this node wrote
@@ -243,7 +232,7 @@ SELECT EXISTS (SELECT 1 FROM {kv} WHERE expires_at <= now()),
 		batch := &pgx.Batch{}
 		batch.Queue(b.q.sql(lockRevision))
 		batch.Queue(b.q.sql(expire), b.events, expireBatch).QueryRow(func(row pgx.Row) error { return row.Scan(&n) })
-		if err := b.write(ctx, batch); err != nil {
+		if err := b.pool.SendBatch(ctx, batch).Close(); err != nil {
 			return -1, err
 		}
 		due = n == expireBatch
@@ -519,39 +508,39 @@ func (b *Backend) tally(k tallyKey, n *count) bool {
 				return
 			}
 			b.tallyMu.Unlock()
-			// A delta near the largest there is goes alone, so it can't
-			// overflow the sum.
-			var together []*count
-			for _, n := range counts {
-				if n.delta > math.MaxInt32 || n.delta < math.MinInt32 {
-					b.count(k, []*count{n})
-				} else {
-					together = append(together, n)
-				}
+			for len(counts) > 0 {
+				n := fitting(counts)
+				b.count(k, counts[:n])
+				counts = counts[n:]
 			}
-			b.count(k, together)
 		}
 	}()
 	return true
 }
 
+// fitting is how many of counts, from the first, have a sum that doesn't
+// overflow.
+func fitting(counts []*count) int {
+	var sum int64
+	for i, n := range counts {
+		if n.delta > 0 && sum > math.MaxInt64-n.delta || n.delta < 0 && sum < math.MinInt64-n.delta {
+			return i
+		}
+		sum += n.delta
+	}
+	return len(counts)
+}
+
 // count adds counts to a counter in one statement, and gives each the total
 // it would have had if they had gone one by one.
 func (b *Backend) count(k tallyKey, counts []*count) {
-	if len(counts) == 0 {
-		return
-	}
 	var sum, total int64
 	for _, n := range counts {
 		sum += n.delta
 	}
 	ctx, cancel := context.WithTimeout(b.running, countTimeout)
 	defer cancel()
-	err := b.slot(ctx, b.counts)
-	if err == nil {
-		err = b.pool.QueryRow(ctx, b.q.sql(add), k.key, sum, k.window).Scan(&total)
-		<-b.counts
-	}
+	err := b.pool.QueryRow(ctx, b.q.sql(add), k.key, sum, k.window).Scan(&total)
 	var pe *pgconn.PgError
 	if len(counts) > 1 && errors.As(err, &pe) && pe.Code == "22003" { // out of range
 		// Some may fit by themselves.
@@ -579,15 +568,15 @@ func (b *Backend) count(k tallyKey, counts []*count) {
 }
 
 // current is whether a counter's row is of the window to count in.
-const current = `c.window_start >= excluded.window_start AND c.window_start <= extract(epoch FROM clock_timestamp()) * 1000000`
+const current = `c.window_start >= excluded.window_start AND c.window_start - c.window_us <= extract(epoch FROM clock_timestamp()) * 1000000`
 
 const add = `
 INSERT INTO {counters} AS c (key, window_us, window_start, value)
 SELECT $1, $3::bigint, (floor(extract(epoch FROM now()) * 1000000 / $3::bigint) * $3::bigint)::bigint, $2::bigint
 ON CONFLICT (key, window_us) DO UPDATE SET
 	-- A statement that waited may have begun in a window before the row's,
-	-- and counts in the row's. A row ahead of the clock is from before the
-	-- database's clock was set back, and starts afresh.
+	-- and counts in the row's. A row over a window ahead of the clock is from
+	-- before the database's clock was set back, and starts afresh.
 	value = CASE WHEN ` + current + ` THEN c.value + excluded.value ELSE excluded.value END,
 	window_start = CASE WHEN ` + current + ` THEN c.window_start ELSE excluded.window_start END
 RETURNING value`

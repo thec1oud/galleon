@@ -46,7 +46,7 @@ func (b *Backend) heartbeat(ctx context.Context) error {
 	if roles == nil {
 		roles = []string{}
 	}
-	_, err := b.pool.Exec(ctx, b.q.sql(`
+	_, err := b.vital.Exec(ctx, b.q.sql(`
 INSERT INTO {members} (node, roles, expires_at) VALUES ($1, $2, now() + $3::bigint * interval '1 microsecond')
 ON CONFLICT (node) DO UPDATE SET roles = excluded.roles, expires_at = excluded.expires_at`),
 		string(b.node), roles, micros(b.cfg.FailureDetection))
@@ -55,7 +55,7 @@ ON CONFLICT (node) DO UPDATE SET roles = excluded.roles, expires_at = excluded.e
 
 // leave removes this node from membership.
 func (b *Backend) leave(ctx context.Context) error {
-	_, err := b.pool.Exec(ctx, b.q.sql(`DELETE FROM {members} WHERE node = $1`), string(b.node))
+	_, err := b.vital.Exec(ctx, b.q.sql(`DELETE FROM {members} WHERE node = $1`), string(b.node))
 	return err
 }
 
