@@ -135,7 +135,7 @@ Read by package `coord-pg`.
 |---|---|---|---|
 | `dsn` **env** **secret** | `string` |  | DSN is the database to coordinate through, when the backend isn't given a pool with UsePool. Its pool\_max\_conns parameter sizes the pool the backend opens. |
 | `schema` **env** | `string` | `galleon_coord` | Schema holds the backend's tables, and is created at start if it doesn't exist. Every node of a cluster must name the same one; two apps on one database keep apart by naming different ones. |
-| `heartbeat` **env** | `time.Duration` | `1s` | Heartbeat is how often a node renews its membership. |
+| `heartbeat` **env** | `time.Duration` | `1s` | Heartbeat is how often a node renews its membership: at least 10ms. |
 | `failure_detection` **env** | `time.Duration` | `5s` | FailureDetection is how long after its last heartbeat a node that stopped is still listed as a member. It is the bound Capabilities reports, and must be at least twice Heartbeat. |
 | `leader_ttl` **env** | `time.Duration` | `10s` | LeaderTTL is the TTL of a leader's lease, renewed every third of it: how long leadership outlives a leader that died. |
-| `history` **env** | `time.Duration` | `10m` | History is how long key-value changes are kept for watchers to catch up on. |
+| `history` **env** | `time.Duration` | `10m` | History is how long key-value changes are kept for watchers to catch up on: at least 30s, so one that is keeping up never falls behind it. |

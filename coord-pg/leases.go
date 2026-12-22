@@ -87,12 +87,19 @@ func checkTTL(ttl time.Duration) error {
 }
 
 // maxWait bounds a wait for a lock or a leader change, in case a
-// notification is lost in a way the listener can't see.
-const maxWait = 5 * time.Second
+// notification is lost in a way the listener can't see. pollTimeout bounds
+// each statement of such a wait, so a connection that vanished is given up
+// for another, and retryWait is the pause after one that failed.
+const (
+	maxWait     = 5 * time.Second
+	pollTimeout = 10 * time.Second
+	retryWait   = time.Second
+)
 
 // acquire waits for key, woken when its row changes or its holder's lease
-// runs out. A grant that took the whole TTL to come back is given up, and
-// asked for again, so acquire never returns an expired lease.
+// runs out. It waits through failures of the database that may pass. A
+// grant that took the whole TTL to come back is given up, and asked for
+// again, so acquire never returns an expired lease.
 func (b *Backend) acquire(ctx context.Context, key string, ttl time.Duration) (*lease, error) {
 	h := keyHash(key)
 	for {
@@ -100,19 +107,25 @@ func (b *Backend) acquire(ctx context.Context, key string, ttl time.Duration) (*
 			return nil, err
 		}
 		woken := b.waitFor(h)
-		l, left, err := b.tryAcquire(ctx, key, ttl)
-		if err != nil {
-			return nil, err
-		}
-		if l != nil {
-			if l.live() {
-				return l, nil
-			}
-			_ = l.Release(ctx)
-			continue
-		}
+		pctx, cancel := context.WithTimeout(ctx, pollTimeout)
+		l, left, err := b.tryAcquire(pctx, key, ttl)
+		cancel()
 		wait := maxWait
-		if left >= 0 && left < wait {
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return nil, ctx.Err()
+		case errors.Is(err, coord.ErrClosed), err != nil && !transient(err):
+			return nil, err
+		case err != nil:
+			b.log.WarnContext(ctx, "coordination lock request failed; retrying", "key", key, "error", err, "in", retryWait)
+			woken, wait = nil, retryWait
+		case l != nil && l.live():
+			return l, nil
+		case l != nil:
+			b.log.WarnContext(ctx, "coordination lock was granted too late to use; retrying", "key", key, "ttl", ttl, "in", retryWait)
+			_ = l.Release(ctx)
+			woken, wait = nil, retryWait
+		case left >= 0 && left < wait:
 			wait = left + time.Millisecond
 		}
 		t := time.NewTimer(wait)
@@ -133,6 +146,10 @@ func (b *Backend) acquire(ctx context.Context, key string, ttl time.Duration) (*
 // tryAcquire grants the lease if key is free. Otherwise it returns how long
 // the holder's lease has left, or -1 if it can't tell.
 func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration) (*lease, time.Duration, error) {
+	if !b.begin() {
+		return nil, 0, coord.ErrClosed
+	}
+	defer b.loops.Done()
 	l := &lease{b: b, key: key, stored: storedKey(key), holder: randomHex(16), ttl: ttl, lost: make(chan struct{})}
 	start := time.Now()
 	var token, left *int64
@@ -141,7 +158,9 @@ func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration)
 		Scan(&token, &told, &left)
 	if err != nil {
 		if !pgconn.SafeToRetry(err) {
-			b.giveBack(l)
+			// The database may have granted it, as when ctx ended meanwhile.
+			b.loops.Add(1) // Stop still waits for this call
+			b.freeLater(l)
 		}
 		return nil, 0, b.fail(ctx, err)
 	}
@@ -167,16 +186,10 @@ func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration)
 	return l, 0, nil
 }
 
-// giveBack frees, in the background, a lease whose grant failed on the way
-// back, as when its caller's context ended: the database may have granted
-// it. If that fails too, the row's expiry frees the key.
-func (b *Backend) giveBack(l *lease) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.state != stateStarted {
-		return
-	}
-	b.loops.Add(1)
+// freeLater frees, in the background, a lease whose statement failed on the
+// way back. If that fails too, the row's expiry frees the key. The caller
+// has added to loops for it.
+func (b *Backend) freeLater(l *lease) {
 	go func() {
 		defer b.loops.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -201,6 +214,7 @@ type lease struct {
 	deadline time.Time
 	timer    *time.Timer
 	ended    bool
+	freed    bool      // the row is known not to be this lease's any more
 	once     sync.Once // closes lost
 }
 
@@ -311,6 +325,7 @@ func (l *lease) Renew(ctx context.Context) error {
 	if tag.RowsAffected() == 0 {
 		// Expired on the database's clock, and maybe taken over.
 		l.endLocked()
+		l.freed = true
 		l.lose()
 		return coord.ErrLeaseLost
 	}
@@ -318,21 +333,35 @@ func (l *lease) Renew(ctx context.Context) error {
 	return nil
 }
 
+// Release ends the lease and frees its key. If the database can't be told,
+// it returns the error, and the key is freed in the background or by its
+// expiry; calling it again tries again.
 func (l *lease) Release(ctx context.Context) error {
 	l.mu.Lock()
-	if l.ended {
-		l.mu.Unlock()
+	by := l.endLocked()
+	done := l.freed || !time.Now().Before(l.deadline) // expired, at the latest
+	l.mu.Unlock()
+	if done {
+		l.lose()
 		return nil
 	}
-	by := l.endLocked()
-	l.mu.Unlock()
-	return classify(ctx, l.finish(ctx, by))
+	err := l.finish(ctx, by)
+	if err != nil && l.b.begin() {
+		l.b.freeLater(l)
+	}
+	return classify(ctx, err)
 }
 
 // free frees the row, if this lease still holds it.
 func (l *lease) free(ctx context.Context) error {
 	var n int64
-	return l.b.pool.QueryRow(ctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
+	err := l.b.pool.QueryRow(ctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
+	if err == nil {
+		l.mu.Lock()
+		l.freed = true
+		l.mu.Unlock()
+	}
+	return err
 }
 
 // ---- leader election ----
@@ -417,14 +446,16 @@ func (e election) Observe(ctx context.Context) <-chan coord.NodeID {
 		var last coord.NodeID
 		for {
 			woken := e.b.waitFor(h)
-			id, left, err := e.leader(ctx)
+			pctx, cancel := context.WithTimeout(ctx, pollTimeout)
+			id, left, err := e.leader(pctx)
+			cancel()
 			wait := maxWait
 			switch {
 			case err != nil:
 				if ctx.Err() != nil || errors.Is(err, coord.ErrClosed) {
 					return
 				}
-				wait = time.Second
+				wait = retryWait
 			case first || id != last:
 				select {
 				case out <- id:

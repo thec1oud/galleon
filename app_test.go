@@ -452,6 +452,31 @@ func TestABackendThatFailsToStartFailsStart(t *testing.T) {
 	}
 }
 
+// A backend that connects in its constructor has only something to stop.
+func TestABackendWithOnlyAStopIsStopped(t *testing.T) {
+	b := &stoppingBackend{Backend: local.New()}
+	app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b.stops != 1 {
+		t.Fatalf("stopped %d times, want once", b.stops)
+	}
+}
+
+type stoppingBackend struct {
+	*local.Backend
+	stops int
+}
+
+func (b *stoppingBackend) Stop(context.Context) error { b.stops++; return nil }
+
 type failingBackend struct{ managedBackend }
 
 func (b *failingBackend) Start(context.Context) error { return errors.New("unreachable") }
