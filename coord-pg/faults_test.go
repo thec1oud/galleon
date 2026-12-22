@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -933,6 +934,60 @@ func TestIsolation(t *testing.T) {
 	}
 }
 
+// A pool with no connection to spare for renewing leases is refused, and in
+// the smallest one allowed, what waits in the database leaves one.
+func TestASmallPoolStillRenewsLeases(t *testing.T) {
+	u, err := url.Parse(testkit.PackageDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsn := func(conns string) string {
+		q := u.Query()
+		q.Set("pool_max_conns", conns)
+		v := *u
+		v.RawQuery = q.Encode()
+		return v.String()
+	}
+	schema := store(t)
+	err = coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: dsn("1"), Schema: schema})).Start(ctx(t))
+	if err == nil || !strings.Contains(err.Error(), "at least 2 connections") {
+		t.Fatalf("Start with one connection = %v", err)
+	}
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: dsn("2"), Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	l, _, err := b.Locks().TryAcquire(ctx(t), "lease", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Counters().Add(ctx(t), "k", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	// A key that has expired has the sweeper wait, too.
+	if _, err := sharedPool(t).Exec(ctx(t), `INSERT INTO `+table(schema, "kv")+` VALUES ('old', '', 0, now())`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := sharedPool(t).Begin(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx(t), `SELECT 1 FROM `+table(schema, "meta")+`, `+table(schema, "counters")+` FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	waiting := ctx(t)
+	go func() { _, _ = b.KV().Put(waiting, "k", nil) }()
+	go func() { _, _ = b.Counters().Add(waiting, "k", 1, time.Hour) }()
+	time.Sleep(1200 * time.Millisecond) // for the sweeper's turn, too
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := l.Renew(rctx); err != nil {
+		t.Fatalf("Renew while the store is locked = %v", err)
+	}
+}
+
 // A store that went back in time, as after a restore, closes its watchers.
 func TestAWatcherAheadOfTheStoreIsClosed(t *testing.T) {
 	schema := store(t)
@@ -979,11 +1034,93 @@ func TestACounterSurvivesTheClockBeingSetBack(t *testing.T) {
 	}
 	add(1)
 	add(2)
-	shift(1) // the next window: this statement may have begun before it
-	add(3)
 	shift(4)
 	add(1)
 	add(2)
+	shift(-1) // the window before
+	add(1)
+}
+
+// A count that waited while its counter moved on by several windows counts
+// in the counter's window, rather than undo it.
+func TestACountThatWaitedKeepsTheNewerWindow(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	const window = 100 * time.Millisecond
+	if _, err := b.Counters().Add(ctx(t), "k", 1, window); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := sharedPool(t).Begin(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx(t), `SELECT 1 FROM `+table(schema, "counters")+` FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	total := make(chan int64, 1)
+	addCtx := ctx(t)
+	go func() {
+		n, err := b.Counters().Add(addCtx, "k", 1, window)
+		if err != nil {
+			t.Error(err)
+		}
+		total <- n
+	}()
+	time.Sleep(5 * window)
+	if _, err := tx.Exec(ctx(t), `UPDATE `+table(schema, "counters")+`
+		SET value = 100, window_start = (floor(extract(epoch FROM clock_timestamp()) * 10) * 100000)::bigint`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if n := <-total; n != 101 {
+		t.Fatalf("total %d, want 101", n)
+	}
+}
+
+// Counts that go in one statement fail one by one.
+func TestACountOutOfRangeFailsAlone(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	if _, err := b.Counters().Add(ctx(t), "k", math.MaxInt64-10, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := sharedPool(t).Begin(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx(t), `SELECT 1 FROM `+table(schema, "counters")+` FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	deltas := []int64{1, 1, 100, math.MaxInt64, 1} // the first holds the statement
+	failed := make(chan int64, len(deltas))
+	addCtx := ctx(t)
+	for i, d := range deltas {
+		go func() {
+			if _, err := b.Counters().Add(addCtx, "k", d, time.Hour); err != nil {
+				failed <- d
+			} else {
+				failed <- 0
+			}
+		}()
+		if i == 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := tx.Rollback(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	got := map[int64]int{}
+	for range deltas {
+		got[<-failed]++
+	}
+	if got[0] != 3 || got[100] != 1 || got[math.MaxInt64] != 1 {
+		t.Fatalf("failures by delta, 0 for none: %v", got)
+	}
 }
 
 // A flood on one counter takes few connections and few statements: every

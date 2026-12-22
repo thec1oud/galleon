@@ -432,7 +432,7 @@ func (a *App) Start(ctx context.Context) error {
 	fail := func(err error) error {
 		stopCtx, cancel := context.WithTimeout(context.Background(), a.settings.stopTimeout)
 		defer cancel()
-		if serr := a.stopAll(stopCtx); serr != nil {
+		if serr := a.stopAll(stopCtx, a.backendTime(stopCtx)); serr != nil {
 			err = errors.Join(err, serr)
 		}
 		if terr := shutdownTelemetry(stopCtx, &a.settings); terr != nil {
@@ -543,6 +543,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	a.state = stateDraining
 	a.mu.Unlock()
+	backendTime := a.backendTime(ctx)
 	if err := a.stopWatchingReadiness(ctx); err != nil {
 		a.log.Warn("ready hook still running at shutdown; draining anyway", "error", err)
 	}
@@ -562,7 +563,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	if err := a.stopAll(ctx); err != nil {
+	if err := a.stopAll(ctx, backendTime); err != nil {
 		errs = append(errs, err)
 	}
 	a.mu.Lock()
@@ -575,7 +576,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (a *App) stopAll(ctx context.Context) error {
+// stopAll stops what started. The backend has at least backendTime, even when
+// those before it used up ctx.
+func (a *App) stopAll(ctx context.Context, backendTime time.Duration) error {
 	var errs []error
 	// Stop hooks pair with a fully started app; after a failed start only the
 	// providers that did start are stopped.
@@ -603,7 +606,7 @@ func (a *App) stopAll(ctx context.Context) error {
 	// The backend stops last: providers and hooks may release leases or
 	// leave membership through it as they stop.
 	if a.backendStarted {
-		if err := a.stopBackend(ctx); err != nil {
+		if err := a.stopBackend(ctx, backendTime); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -616,13 +619,27 @@ func (a *App) stopAll(ctx context.Context) error {
 // waiting for their whole TTL.
 const backendStopTime = 5 * time.Second
 
-func (a *App) stopBackend(ctx context.Context) error {
+// backendTime is backendStopTime, or less if a shutdown that begins with ctx
+// has less for everything.
+func (a *App) backendTime(ctx context.Context) time.Duration {
+	least := min(backendStopTime, a.settings.stopTimeout)
+	if d, ok := ctx.Deadline(); ok {
+		least = min(least, time.Until(d))
+	}
+	if ctx.Err() != nil {
+		return 0
+	}
+	return least
+}
+
+// stopBackend stops the backend, if it can be, in what is left of ctx, but
+// no less than least.
+func (a *App) stopBackend(ctx context.Context, least time.Duration) error {
 	s, ok := a.backend.(Stopper)
 	if !ok {
 		return nil
 	}
-	least := min(backendStopTime, a.settings.stopTimeout)
-	if d, ok := ctx.Deadline(); ctx.Err() != nil || ok && time.Until(d) < least {
+	if d, ok := ctx.Deadline(); least > 0 && (ctx.Err() != nil || ok && time.Until(d) < least) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), least)
 		defer cancel()
@@ -641,7 +658,7 @@ func (a *App) stopUnstartedBackend(ctx context.Context) error {
 	if _, ok := a.backend.(Starter); ok {
 		return nil
 	}
-	return a.stopBackend(ctx)
+	return a.stopBackend(ctx, 0)
 }
 
 func (a *App) runHook(ctx context.Context, h hook, kind string) error {

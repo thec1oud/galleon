@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/thec1oud/galleon/coord"
 	"github.com/thec1oud/galleon/errs"
@@ -207,6 +209,8 @@ func (b *Backend) write(ctx context.Context, batch *pgx.Batch) error {
 		return err
 	}
 	defer func() { <-b.writes }()
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
 	return b.pool.SendBatch(ctx, batch).Close()
 }
 
@@ -239,7 +243,7 @@ SELECT EXISTS (SELECT 1 FROM {kv} WHERE expires_at <= now()),
 		batch := &pgx.Batch{}
 		batch.Queue(b.q.sql(lockRevision))
 		batch.Queue(b.q.sql(expire), b.events, expireBatch).QueryRow(func(row pgx.Row) error { return row.Scan(&n) })
-		if err := b.pool.SendBatch(ctx, batch).Close(); err != nil {
+		if err := b.write(ctx, batch); err != nil {
 			return -1, err
 		}
 		due = n == expireBatch
@@ -274,7 +278,7 @@ type watcher struct {
 type place struct {
 	epoch    string
 	revision int64
-	made     *time.Time // nil when the change is no longer kept
+	made     *time.Time // nil when the change was no longer kept
 }
 
 func (w *watcher) wake() {
@@ -410,11 +414,15 @@ FROM top LEFT JOIN LATERAL (
 		}
 		switch {
 		case top.epoch != from.epoch, top.revision < from.revision,
-			fromMade != nil && from.made != nil && !fromMade.Equal(*from.made),
+			// The change at the place is another, or is back after it was pruned.
+			fromMade != nil && (from.made == nil || !fromMade.Equal(*from.made)),
 			top.revision > from.revision && (low == nil || *low > from.revision+1):
 			return nil, from, false, true, nil
 		}
 		next = top
+		if top.revision == from.revision {
+			next.made = from.made // which may be pruned by now
+		}
 		if rev == nil {
 			continue
 		}
@@ -511,7 +519,17 @@ func (b *Backend) tally(k tallyKey, n *count) bool {
 				return
 			}
 			b.tallyMu.Unlock()
-			b.count(k, counts)
+			// A delta near the largest there is goes alone, so it can't
+			// overflow the sum.
+			var together []*count
+			for _, n := range counts {
+				if n.delta > math.MaxInt32 || n.delta < math.MinInt32 {
+					b.count(k, []*count{n})
+				} else {
+					together = append(together, n)
+				}
+			}
+			b.count(k, together)
 		}
 	}()
 	return true
@@ -520,6 +538,9 @@ func (b *Backend) tally(k tallyKey, n *count) bool {
 // count adds counts to a counter in one statement, and gives each the total
 // it would have had if they had gone one by one.
 func (b *Backend) count(k tallyKey, counts []*count) {
+	if len(counts) == 0 {
+		return
+	}
 	var sum, total int64
 	for _, n := range counts {
 		sum += n.delta
@@ -530,6 +551,14 @@ func (b *Backend) count(k tallyKey, counts []*count) {
 	if err == nil {
 		err = b.pool.QueryRow(ctx, b.q.sql(add), k.key, sum, k.window).Scan(&total)
 		<-b.counts
+	}
+	var pe *pgconn.PgError
+	if len(counts) > 1 && errors.As(err, &pe) && pe.Code == "22003" { // out of range
+		// Some may fit by themselves.
+		for _, n := range counts {
+			b.count(k, []*count{n})
+		}
+		return
 	}
 	if err != nil {
 		if b.closed() {
@@ -549,12 +578,16 @@ func (b *Backend) count(k tallyKey, counts []*count) {
 	}
 }
 
+// current is whether a counter's row is of the window to count in.
+const current = `c.window_start >= excluded.window_start AND c.window_start <= extract(epoch FROM clock_timestamp()) * 1000000`
+
 const add = `
 INSERT INTO {counters} AS c (key, window_us, window_start, value)
 SELECT $1, $3::bigint, (floor(extract(epoch FROM now()) * 1000000 / $3::bigint) * $3::bigint)::bigint, $2::bigint
 ON CONFLICT (key, window_us) DO UPDATE SET
-	-- A statement that began just before the row's window counts in it. One
-	-- further ahead is from before the database's clock was set back.
-	value = CASE WHEN c.window_start - excluded.window_start IN (0, c.window_us) THEN c.value + excluded.value ELSE excluded.value END,
-	window_start = CASE WHEN c.window_start - excluded.window_start = c.window_us THEN c.window_start ELSE excluded.window_start END
+	-- A statement that waited may have begun in a window before the row's,
+	-- and counts in the row's. A row ahead of the clock is from before the
+	-- database's clock was set back, and starts afresh.
+	value = CASE WHEN ` + current + ` THEN c.value + excluded.value ELSE excluded.value END,
+	window_start = CASE WHEN ` + current + ` THEN c.window_start ELSE excluded.window_start END
 RETURNING value`
