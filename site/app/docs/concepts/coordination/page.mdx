@@ -36,7 +36,7 @@ Redis, NATS and etcd backends are not built yet. Every backend must pass the con
 
 ### What `coordpg` guarantees
 
-`coordpg` keeps everything in tables of one schema (`coord_pg.schema`, `galleon_coord` by default), which it creates at start. Every node of a cluster names the same schema. Beside its pool, a node keeps up to three connections for itself: one to listen on, and two for renewing leases and membership, which a busy pool must not hold up.
+`coordpg` keeps everything in tables of one schema (`coord_pg.schema`, `galleon_coord` by default), which it creates at start. Every node of a cluster names the same schema. Beside its pool, a node opens a few connections for itself: one to listen on, and two, or a quarter of the pool's size if that is more, for renewing leases and membership, which a busy pool must not hold up.
 
 | Capability | How | Guarantee |
 |---|---|---|

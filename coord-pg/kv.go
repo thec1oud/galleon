@@ -127,7 +127,9 @@ func (k kv) Get(ctx context.Context, key string) (coord.Entry, error) {
 	}
 	var e coord.Entry
 	var rev int64
-	err := k.b.pool.QueryRow(ctx, k.b.q.sql(`SELECT value, revision FROM {kv} WHERE key = $1 AND `+live), key).Scan(&e.Value, &rev)
+	lctx, cancel := limited(ctx)
+	defer cancel()
+	err := k.b.pool.QueryRow(lctx, k.b.q.sql(`SELECT value, revision FROM {kv} WHERE key = $1 AND `+live), key).Scan(&e.Value, &rev)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return coord.Entry{}, coord.ErrNotFound
 	}
@@ -168,7 +170,9 @@ func (k kv) Put(ctx context.Context, key string, value []byte, opts ...coord.Put
 	var told int64
 	batch.Queue(k.b.q.sql(put), key, value, micros(o.TTL), k.b.events, cond, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&rev, &told) })
-	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
+	lctx, cancel := limited(ctx)
+	defer cancel()
+	if err := k.b.pool.SendBatch(lctx, batch).Close(); err != nil {
 		return 0, k.b.fail(ctx, err)
 	}
 	if rev == nil {
@@ -194,7 +198,9 @@ func (k kv) Delete(ctx context.Context, key string, opts ...coord.PutOption) err
 	var gone, told int64
 	batch.Queue(k.b.q.sql(del), key, k.b.events, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&existed, &gone, &told) })
-	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
+	lctx, cancel := limited(ctx)
+	defer cancel()
+	if err := k.b.pool.SendBatch(lctx, batch).Close(); err != nil {
 		return k.b.fail(ctx, err)
 	}
 	if o.IfRevision != 0 && gone == 0 {
@@ -518,15 +524,17 @@ func (b *Backend) tally(k tallyKey, n *count) bool {
 	return true
 }
 
-// fitting is how many of counts, from the first, have a sum that doesn't
-// overflow.
+// fitting is how many of counts, from the first, can go in one statement:
+// those whose sizes add up to well under the largest total, so neither their
+// sum nor any total on the way to it overflows. The first always can.
 func fitting(counts []*count) int {
-	var sum int64
+	const most = math.MaxInt64 / 4
+	var size int64
 	for i, n := range counts {
-		if n.delta > 0 && sum > math.MaxInt64-n.delta || n.delta < 0 && sum < math.MinInt64-n.delta {
-			return i
+		if n.delta > most || n.delta < -most || size > most {
+			return max(i, 1)
 		}
-		sum += n.delta
+		size += max(n.delta, -n.delta)
 	}
 	return len(counts)
 }

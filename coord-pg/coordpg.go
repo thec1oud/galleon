@@ -270,9 +270,9 @@ const (
 type Option func(*Backend)
 
 // UsePool coordinates through pool, which the caller keeps and closes after
-// the backend stops. The backend also opens up to three connections of its
-// own, with pool's settings: one to listen on, and two for what keeps leases
-// and membership alive. The pool's connections must default to read committed
+// the backend stops. The backend also opens connections of its own, with
+// pool's settings: one to listen on, and up to a quarter of the pool's
+// number, or two, for what keeps leases and membership alive. The pool's connections must default to read committed
 // isolation, as PostgreSQL's do (CodeIsolation).
 func UsePool(pool *pgxpool.Pool) Option { return func(b *Backend) { b.pool = pool } }
 
@@ -428,7 +428,7 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 			fmt.Sprintf("the coordination backend's pool defaults to %s isolation: it needs read committed", isolation))
 	}
 	vital := b.pool.Config()
-	vital.MaxConns, vital.MinConns, vital.MinIdleConns = vitalConns, 0, 0
+	vital.MaxConns, vital.MinConns, vital.MinIdleConns = vitalConns(vital.MaxConns), 0, 0
 	if b.vital, err = pgxpool.NewWithConfig(ctx, vital); err != nil {
 		return b.fail(ctx, err)
 	}
@@ -466,8 +466,27 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 	return nil
 }
 
-// vitalConns is two, so that one that vanished doesn't hold up the rest.
-const vitalConns = 2
+// vitalConns is how many connections the backend may open for what keeps
+// leases and membership alive: a quarter as many as the pool, for a node
+// with very many leases, and at least two, so that one that vanished doesn't
+// hold up the rest.
+func vitalConns(pool int32) int32 { return max(2, pool/4) }
+
+// vitalTimeout bounds each statement on them, and callTimeout one on the
+// pool whose caller set no deadline, so that a connection that vanished is
+// given up for another.
+const (
+	vitalTimeout = 5 * time.Second
+	callTimeout  = 10 * time.Second
+)
+
+// limited gives ctx a deadline if it has none.
+func limited(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, callTimeout)
+}
 
 // cleanupTimeout bounds a statement that tidies up after a call that has
 // already failed.
