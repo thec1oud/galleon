@@ -251,9 +251,13 @@ type Backend struct {
 	sweep   chan struct{}      // asks the sweeper to run now
 
 	// writes has a slot for each key-value write that may hold one of the
-	// pool's connections. Writes queue for one row, and must leave
-	// connections for renewing leases and membership.
-	writes chan struct{}
+	// pool's connections, and counts one for each count or message. They
+	// can queue for a row, and must leave connections for renewing leases
+	// and membership.
+	writes, counts chan struct{}
+
+	tallyMu sync.Mutex // taken before mu
+	tallies map[tallyKey]*tally
 }
 
 type state uint8
@@ -300,6 +304,7 @@ func New(opts ...Option) *Backend {
 		waits:   map[string]chan struct{}{},
 		subs:    map[string]map[*subscription]struct{}{},
 		watches: map[*watcher]struct{}{},
+		tallies: map[tallyKey]*tally{},
 		sweep:   make(chan struct{}, 1),
 
 		listenCheck: 10 * time.Second,
@@ -422,7 +427,9 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 		return errs.New(errs.FailedPrecondition, CodeIsolation,
 			fmt.Sprintf("the coordination backend's pool defaults to %s isolation: it needs read committed", isolation))
 	}
-	b.writes = make(chan struct{}, max(1, int(b.pool.Config().MaxConns)/4))
+	conns := int(b.pool.Config().MaxConns)
+	b.writes = make(chan struct{}, max(1, conns/4))
+	b.counts = make(chan struct{}, max(1, conns/2))
 	b.q = newQueries(b.cfg.Schema)
 	b.events = channelName(b.cfg.Schema, "e", "")
 	if b.epoch, err = b.install(ctx); err != nil {
@@ -538,6 +545,19 @@ func releaseAll(ctx context.Context, leases []*lease) []error {
 	}
 	wg.Wait()
 	return problems
+}
+
+// slot waits for one of slots, which the caller gives back by receiving
+// from it.
+func (b *Backend) slot(ctx context.Context, slots chan struct{}) error {
+	select {
+	case slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.running.Done():
+		return coord.ErrClosed
+	}
 }
 
 // within runs f, which goes on in the background if ctx ends first.

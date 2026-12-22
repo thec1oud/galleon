@@ -203,12 +203,8 @@ func (k kv) Delete(ctx context.Context, key string, opts ...coord.PutOption) err
 
 // write sends a write once it has one of the slots for them.
 func (b *Backend) write(ctx context.Context, batch *pgx.Batch) error {
-	select {
-	case b.writes <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-b.running.Done():
-		return coord.ErrClosed
+	if err := b.slot(ctx, b.writes); err != nil {
+		return err
 	}
 	defer func() { <-b.writes }()
 	return b.pool.SendBatch(ctx, batch).Close()
@@ -268,6 +264,17 @@ type watcher struct {
 	b      *Backend
 	prefix string
 	signal chan struct{}
+	at     place
+}
+
+// place is how far a watcher has read. A revision alone doesn't tell a store
+// that was created again, or went back to an earlier state and then moved
+// on, from the one it was read from: the epoch and the time its change was
+// made do.
+type place struct {
+	epoch    string
+	revision int64
+	made     *time.Time // nil when the change is no longer kept
 }
 
 func (w *watcher) wake() {
@@ -308,8 +315,9 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 		delete(k.b.watches, w)
 		k.b.mu.Unlock()
 	}
-	var cursor int64
-	if err := k.b.pool.QueryRow(ctx, k.b.q.sql(`SELECT kv_revision FROM {meta}`)).Scan(&cursor); err != nil {
+	if err := k.b.pool.QueryRow(ctx, k.b.q.sql(`
+SELECT epoch, kv_revision, (SELECT at FROM {history} WHERE revision = kv_revision) FROM {meta}`)).
+		Scan(&w.at.epoch, &w.at.revision, &w.at.made); err != nil {
 		forget()
 		return nil, k.b.fail(ctx, err)
 	}
@@ -322,14 +330,14 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 		defer cancel()
 		defer unhook()
 		for {
-			events, next, more, gap, err := w.read(ctx, cursor)
+			events, next, more, gap, err := w.read(ctx)
 			switch {
 			case err != nil && ctx.Err() != nil:
 				return
 			case err != nil:
 				k.b.log.Warn("coordination watch read failed; retrying", "prefix", prefix, "error", err)
 			case gap:
-				k.b.log.Warn("coordination watch missed changes that are no longer kept, and is closed", "prefix", prefix, "revision", cursor)
+				k.b.log.Warn("coordination watch missed changes that are no longer kept, and is closed", "prefix", prefix, "revision", w.at.revision)
 				return
 			default:
 				for _, ev := range events {
@@ -339,11 +347,9 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 						return
 					}
 				}
-				if next > cursor {
-					cursor = next
-					if more {
-						continue
-					}
+				w.at = next
+				if more {
+					continue
 				}
 			}
 			wait := maxWait
@@ -364,42 +370,49 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 	return out, nil
 }
 
-// read returns the changes of the watcher's keys after cursor, the revision
+// read returns the changes of the watcher's keys after its place, the place
 // it has read up to, and whether more may follow. A read that fails or runs
 // out of time part way returns what it has, so that large values can't keep
-// a watcher from moving on. gap reports that history after cursor has
-// been pruned, so changes were missed. Every revision has a row of
-// history until it is pruned, so the oldest row tells.
-func (w *watcher) read(ctx context.Context, cursor int64) (events []coord.Event, next int64, more, gap bool, err error) {
+// a watcher from moving on. gap reports that changes may have been missed:
+// history after the place has been pruned, or the store isn't the one the
+// place is in. Every revision has a row of history until it is pruned, so
+// the oldest row tells the first.
+func (w *watcher) read(ctx context.Context) (events []coord.Event, next place, more, gap bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, watchReadTimeout)
 	defer cancel()
+	from := w.at
 	rows, err := w.b.pool.Query(ctx, w.b.q.sql(`
-WITH top AS (SELECT kv_revision AS h FROM {meta}),
-	low AS (SELECT min(revision) AS m FROM {history})
-SELECT top.h, low.m, c.revision, c.key, c.value, c.deleted
-FROM top CROSS JOIN low LEFT JOIN LATERAL (
-	SELECT revision, key, value, deleted FROM {history}
+WITH top AS (SELECT epoch, kv_revision AS h FROM {meta})
+SELECT top.epoch, top.h,
+	(SELECT at FROM {history} WHERE revision = top.h),
+	(SELECT min(revision) FROM {history}),
+	(SELECT at FROM {history} WHERE revision = $1),
+	c.revision, c.key, c.value, c.deleted, c.at
+FROM top LEFT JOIN LATERAL (
+	SELECT revision, key, value, deleted, at FROM {history}
 	WHERE revision > $1 AND revision <= top.h AND starts_with(key, $2)
 	ORDER BY revision LIMIT $3
-) c ON true`), cursor, w.prefix, watchBatch)
+) c ON true`), from.revision, w.prefix, watchBatch)
 	if err != nil {
-		return nil, 0, false, false, err
+		return nil, from, false, false, err
 	}
 	defer rows.Close()
-	next = cursor
+	last := from // the last event's
 	for rows.Next() {
-		var top int64
+		var top place
 		var low, rev *int64
+		var fromMade, made *time.Time
 		var key *string
 		var value []byte
 		var deleted *bool
-		if err := rows.Scan(&top, &low, &rev, &key, &value, &deleted); err != nil {
-			return nil, 0, false, false, err
+		if err := rows.Scan(&top.epoch, &top.revision, &top.made, &low, &fromMade, &rev, &key, &value, &deleted, &made); err != nil {
+			return nil, from, false, false, err
 		}
-		// A store that lost its last changes, in a failover or a restore,
-		// counts again from below the cursor.
-		if top < cursor || top > cursor && (low == nil || *low > cursor+1) {
-			return nil, 0, false, true, nil
+		switch {
+		case top.epoch != from.epoch, top.revision < from.revision,
+			fromMade != nil && from.made != nil && !fromMade.Equal(*from.made),
+			top.revision > from.revision && (low == nil || *low > from.revision+1):
+			return nil, from, false, true, nil
 		}
 		next = top
 		if rev == nil {
@@ -410,14 +423,14 @@ FROM top CROSS JOIN low LEFT JOIN LATERAL (
 			ev.Type, ev.Entry.Value = coord.EventDelete, nil
 		}
 		events = append(events, ev)
+		last = place{epoch: top.epoch, revision: *rev, made: made}
 	}
 	err = rows.Err()
 	if err != nil && len(events) == 0 {
-		return nil, 0, false, false, err
+		return nil, from, false, false, err
 	}
 	if err != nil || len(events) == watchBatch {
-		// Read on from the last one returned.
-		return events, int64(events[len(events)-1].Entry.Revision), true, false, nil
+		return events, last, true, false, nil // read on from the last one
 	}
 	return events, next, false, false, nil
 }
@@ -426,8 +439,30 @@ FROM top CROSS JOIN low LEFT JOIN LATERAL (
 
 type counters struct{ b *Backend }
 
+// tallyKey is one counter, and tally the counts of it that wait for the
+// statement now running to end. They then go in one statement together, so
+// a flood of calls on one key takes one connection, and waits for about two
+// statements rather than for its turn at the counter's row.
+type tallyKey struct {
+	key    string
+	window int64 // in microseconds
+}
+
+type tally struct{ waiting []*count }
+
+type count struct {
+	delta int64
+	done  chan struct{} // closed once total or err is set
+	total int64
+	err   error
+}
+
+// countTimeout bounds one statement of a tally.
+const countTimeout = 5 * time.Second
+
 // Add counts in windows aligned to the Unix epoch on the database's clock,
-// so every node agrees on when a window starts.
+// so every node agrees on when a window starts. A count whose ctx ends while
+// it waits may still be added.
 func (c counters) Add(ctx context.Context, key string, delta int64, window time.Duration) (int64, error) {
 	if err := c.b.ready(); err != nil {
 		return 0, err
@@ -435,8 +470,86 @@ func (c counters) Add(ctx context.Context, key string, delta int64, window time.
 	if window < time.Microsecond {
 		return 0, errs.New(errs.InvalidArgument, CodeInvalidArgument, "a counter's window must be at least 1µs")
 	}
-	var n int64
-	err := c.b.pool.QueryRow(ctx, c.b.q.sql(`
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	n := &count{delta: delta, done: make(chan struct{})}
+	if !c.b.tally(tallyKey{storedKey(key), micros(window)}, n) {
+		return 0, coord.ErrClosed
+	}
+	select {
+	case <-n.done:
+		return n.total, n.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// tally has n counted, after the statement now running for its key, if there
+// is one. It reports false if the backend has stopped.
+func (b *Backend) tally(k tallyKey, n *count) bool {
+	b.tallyMu.Lock()
+	defer b.tallyMu.Unlock()
+	if t := b.tallies[k]; t != nil {
+		t.waiting = append(t.waiting, n)
+		return true
+	}
+	if !b.begin() {
+		return false
+	}
+	t := &tally{waiting: []*count{n}}
+	b.tallies[k] = t
+	go func() {
+		defer b.loops.Done()
+		for {
+			b.tallyMu.Lock()
+			counts := t.waiting
+			t.waiting = nil
+			if len(counts) == 0 {
+				delete(b.tallies, k)
+				b.tallyMu.Unlock()
+				return
+			}
+			b.tallyMu.Unlock()
+			b.count(k, counts)
+		}
+	}()
+	return true
+}
+
+// count adds counts to a counter in one statement, and gives each the total
+// it would have had if they had gone one by one.
+func (b *Backend) count(k tallyKey, counts []*count) {
+	var sum, total int64
+	for _, n := range counts {
+		sum += n.delta
+	}
+	ctx, cancel := context.WithTimeout(b.running, countTimeout)
+	defer cancel()
+	err := b.slot(ctx, b.counts)
+	if err == nil {
+		err = b.pool.QueryRow(ctx, b.q.sql(add), k.key, sum, k.window).Scan(&total)
+		<-b.counts
+	}
+	if err != nil {
+		if b.closed() {
+			err = coord.ErrClosed
+		} else {
+			err = classify(context.Background(), err)
+		}
+	}
+	total -= sum
+	for _, n := range counts {
+		total += n.delta
+		n.total, n.err = total, err
+		if err != nil {
+			n.total = 0
+		}
+		close(n.done)
+	}
+}
+
+const add = `
 INSERT INTO {counters} AS c (key, window_us, window_start, value)
 SELECT $1, $3::bigint, (floor(extract(epoch FROM now()) * 1000000 / $3::bigint) * $3::bigint)::bigint, $2::bigint
 ON CONFLICT (key, window_us) DO UPDATE SET
@@ -444,9 +557,4 @@ ON CONFLICT (key, window_us) DO UPDATE SET
 	-- further ahead is from before the database's clock was set back.
 	value = CASE WHEN c.window_start - excluded.window_start IN (0, c.window_us) THEN c.value + excluded.value ELSE excluded.value END,
 	window_start = CASE WHEN c.window_start - excluded.window_start = c.window_us THEN c.window_start ELSE excluded.window_start END
-RETURNING value`), storedKey(key), delta, micros(window)).Scan(&n)
-	if err != nil {
-		return 0, c.b.fail(ctx, err)
-	}
-	return n, nil
-}
+RETURNING value`
