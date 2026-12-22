@@ -212,7 +212,8 @@ type Authenticator struct {
 // demand is a fetch that tokens no known key verifies are waiting for.
 type demand struct {
 	done chan struct{}
-	err  error // why it failed; set before done closes
+	err  error  // why it failed; set before done closes
+	gen  uint64 // the key set loaded when it ended; set before done closes
 }
 
 // demandCooldown bounds how often such tokens can trigger a fetch. Anyone can
@@ -375,6 +376,13 @@ func (a *Authenticator) refreshOnDemand(ctx context.Context) error {
 	d := a.demand
 	if d == nil && time.Now().Before(a.nextDemand) {
 		d = a.lastDemand
+		a.mu.RLock()
+		gen := a.gen
+		a.mu.RUnlock()
+		if gen != d.gen { // a scheduled fetch has succeeded since
+			a.demandMu.Unlock()
+			return nil
+		}
 	}
 	if d == nil {
 		d = &demand{done: make(chan struct{})}
@@ -389,6 +397,9 @@ func (a *Authenticator) refreshOnDemand(ctx context.Context) error {
 			if d.err = a.refresh(life); d.err != nil {
 				a.log.Warn("jwt: fetching the issuer's keys for an unknown key failed", "issuer", a.cfg.Issuer, "error", d.err)
 			}
+			a.mu.RLock()
+			d.gen = a.gen
+			a.mu.RUnlock()
 			a.demandMu.Lock()
 			a.demand, a.lastDemand, a.nextDemand = nil, d, time.Now().Add(demandCooldown)
 			a.demandMu.Unlock()
@@ -582,6 +593,10 @@ func (a *Authenticator) checkSignature(ctx context.Context, alg, kid string, inp
 			continue
 		}
 		switch {
+		// A key that could have made the signature didn't, so the token is
+		// called invalid even if the fetch failed. If the issuer reuses or
+		// omits kids, that may wrongly refuse a token signed with its newest
+		// key while the issuer is down.
 		case loaded && slices.ContainsFunc(keys, candidate):
 			return security.InvalidCredentials("the bearer token's signature doesn't verify", errSignature)
 		case !loaded || (fetchErr != nil && gen == tried):
