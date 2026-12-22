@@ -3,10 +3,12 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/thec1oud/galleon"
@@ -208,5 +210,102 @@ func TestCommandsDescribeEveryCommand(t *testing.T) {
 	}
 	if got := strings.Join(names, ","); got != "serve,migrate status,migrate plan,migrate apply" {
 		t.Errorf("commands %s", got)
+	}
+}
+
+// checked is a migrator that is up to date and also verifies, plans and
+// lists background tasks, as its fields say.
+type checked struct {
+	schema
+	verify func(ctx context.Context) (migrate.Drift, error)
+	tasks  func() ([]migrate.BackgroundTask, error)
+}
+
+func (c *checked) Verify(ctx context.Context) (migrate.Drift, error) { return c.verify(ctx) }
+
+func (c *checked) BackgroundTasks(context.Context) ([]migrate.BackgroundTask, error) {
+	if c.tasks == nil {
+		return nil, nil
+	}
+	return c.tasks()
+}
+
+// with returns the options of an app whose only migrator is m, logging to
+// log, with extra registrations.
+func with(m migrate.Migrator, log io.Writer, extra ...galleon.Option) []galleon.Option {
+	return append([]galleon.Option{
+		galleon.Name("orders"),
+		galleon.Logger(slog.New(slog.NewTextHandler(log, nil))),
+		galleon.Coordination(local.New()),
+		galleon.Deploy(galleon.SingleNode),
+		galleon.Modules(galleon.ModuleFunc("m", func(r *galleon.Registry) error {
+			galleon.Migrator(r, "schema", func() migrate.Migrator { return m })
+			return nil
+		})),
+	}, extra...)
+}
+
+func TestStatusFailsWhenAReadFails(t *testing.T) {
+	clean := func(context.Context) (migrate.Drift, error) { return migrate.Drift{}, nil }
+	for _, tc := range []struct {
+		name   string
+		verify func(context.Context) (migrate.Drift, error)
+		tasks  func() ([]migrate.BackgroundTask, error)
+		code   int
+	}{
+		{"clean", clean, nil, cli.ExitOK},
+		{"drift", func(context.Context) (migrate.Drift, error) {
+			return migrate.Drift{Differences: []string{"extra column"}}, nil
+		}, nil, cli.ExitOK},
+		{"verify fails", func(context.Context) (migrate.Drift, error) { return migrate.Drift{}, errors.New("boom") }, nil, cli.ExitFailed},
+		{"tasks fail", clean, func() ([]migrate.BackgroundTask, error) { return nil, errors.New("boom") }, cli.ExitFailed},
+	} {
+		m := &checked{schema: schema{up: true}, verify: tc.verify, tasks: tc.tasks}
+		code, out, errs := runCLI(t, with(m, io.Discard), "migrate", "status")
+		if code != tc.code || (code == cli.ExitFailed) != strings.Contains(errs, "schema couldn't be read in full") {
+			t.Errorf("%s: %d\n%s\n%s", tc.name, code, out, errs)
+		}
+	}
+}
+
+func TestASignalCancelsACommand(t *testing.T) {
+	m := &checked{schema: schema{up: true}, verify: func(ctx context.Context) (migrate.Drift, error) {
+		if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+			t.Error(err)
+		}
+		<-ctx.Done()
+		return migrate.Drift{}, ctx.Err()
+	}}
+	code, out, _ := runCLI(t, with(m, io.Discard), "migrate", "status")
+	if code != cli.ExitFailed || !strings.Contains(out, "verify failed: context canceled") {
+		t.Fatalf("%d\n%s", code, out)
+	}
+}
+
+// stubborn is a provider whose Stop fails.
+type stubborn struct{}
+
+func (stubborn) Stop(context.Context) error { return errors.New("won't stop") }
+
+func TestAnAppThatDoesntStopCleanlyFailsAfterItsReport(t *testing.T) {
+	s := &schema{risk: migrate.Safe}
+	opts := append(with(nil, io.Discard)[:4:4], galleon.Modules(galleon.ModuleFunc("m", func(r *galleon.Registry) error {
+		galleon.Provide[*stubborn](r, func() *stubborn { return &stubborn{} })
+		galleon.Migrator(r, "schema", func(*stubborn) migrate.Migrator { return s })
+		return nil
+	})))
+	code, out, errs := runCLI(t, opts, "migrate", "apply")
+	if code != cli.ExitFailed || !s.up || !strings.Contains(out, "schema: applied, 1 step(s)") || !strings.Contains(errs, "won't stop") {
+		t.Fatalf("%d\n%s\n%s", code, out, errs)
+	}
+}
+
+func TestOnlyApplyWarnsOfAProcessWideLock(t *testing.T) {
+	const warning = "holds within this process only"
+	for args, want := range map[string]bool{"status": false, "plan": false, "apply": true} {
+		var log bytes.Buffer
+		if _, out, errs := runCLI(t, with(&schema{risk: migrate.Safe}, &log), "migrate", args); strings.Contains(log.String(), warning) != want {
+			t.Errorf("migrate %s: warned %v\n%s\n%s\n%s", args, !want, out, errs, log.String())
+		}
 	}
 }

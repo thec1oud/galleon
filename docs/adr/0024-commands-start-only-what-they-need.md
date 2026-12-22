@@ -33,7 +33,13 @@ Like `Start`, it runs once: the app can't start afterwards.
 - A command doesn't open the HTTP port or run a module's start-up work, so
   it can run beside the serving nodes.
 - The policy and the lock are unchanged: a command is refused what boot
-  would be refused, and waits for the same lock.
+  would be refused, and takes the same lock from the same backend. How far
+  that lock reaches is the backend's: `coord/local` holds it within one
+  process, and a command is always a process of its own, so there it
+  excludes neither a node nor another command. `migrate apply` warns, and
+  the operator must run one at a time until the app has a cluster backend.
+- A command that did its work still fails if what it started doesn't stop
+  cleanly, as serving does; its report has said what was applied.
 - A migrator's constructor must take what it needs as parameters, which
   the seam already required; one that reached for a provider some other
   way would find it unstarted. A provider that matters only for its side

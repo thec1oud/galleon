@@ -635,3 +635,30 @@ func TestWithMigrationsStopsWhatItStartedWhenFnPanics(t *testing.T) {
 		t.Errorf("the app is still migrating after the panic: %v", err)
 	}
 }
+
+// unreachable is a provider whose Start fails.
+type unreachable struct{}
+
+func (*unreachable) Start(context.Context) error { return errors.New("no route") }
+
+func TestWithMigrationsStopsWhatStartedWhenAProviderFails(t *testing.T) {
+	var mu sync.Mutex
+	var applied, life []string
+	s := newStub("schema", &applied, &mu)
+	app, err := galleon.New(base(migratorModule("m", func(r *galleon.Registry) {
+		galleon.Provide[*dbHandle](r, func() *dbHandle { return &dbHandle{&lifecycle{"db", &life}} })
+		galleon.Provide[*unreachable](r, func(*dbHandle) *unreachable { return &unreachable{} })
+		galleon.Migrator(r, "schema", func(*unreachable) migrate.Migrator { return s })
+	}))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = app.WithMigrations(context.Background(), func(context.Context, *galleon.Migrations) error { called = true; return nil })
+	if called || err == nil || !strings.Contains(err.Error(), "no route") {
+		t.Fatalf("called %v, err %v", called, err)
+	}
+	if got := strings.Join(life, ","); got != "start db,stop db" {
+		t.Errorf("lifecycle %q", got)
+	}
+}

@@ -23,7 +23,7 @@ Reports go to stdout, and errors and usage to stderr. The app's logs go wherever
 | Code | Meaning |
 |---|---|
 | `0` | The command did what it was asked. |
-| `1` | The app didn't boot, or the command failed, was refused by the policy, or found a migrator not ready. |
+| `1` | The app didn't boot or stop cleanly, or the command failed, was refused by the policy, or found a migrator not ready. |
 | `2` | The command line is wrong; usage goes to stderr. |
 
 Each command's section says what `0` and `1` mean for it.
@@ -51,12 +51,12 @@ This is what the binary does without a command. At boot the app acts on its migr
 
 Print each migrator's status: its state, whether the policy counts it ready, its drift and its background tasks.
 
-Reads the database and changes nothing. It exits 1 when any migrator isn't ready, so a deploy can check the schema before it sends traffic.
+Reads the database and changes nothing. It exits 1 when any migrator isn't ready, so a deploy can check the schema before it sends traffic. Drift is printed, but doesn't make an up-to-date migrator unready; a verification that couldn't finish exits 1.
 
 | Exit code | When |
 |---|---|
-| `0` | Every migrator is ready. |
-| `1` | The app didn't boot, a status couldn't be read, or a migrator isn't ready. |
+| `0` | Every migrator is ready, and everything asked of it could be read. |
+| `1` | The app didn't boot or stop cleanly, a migrator isn't ready, or its status, drift or background tasks couldn't be read. |
 
 ## migrate plan
 
@@ -68,7 +68,9 @@ Print what migrate apply would do: each migrator's pending steps, their risks, t
 
 It changes nothing. Approve a plan by pinning its fingerprint in the `migrate` section's `approve` key, or `<APP>_MIGRATE_APPROVE`, as `name=fingerprint` pairs.
 
-With `-offline`, a migrator that can plan without a database plans every change as if the database were empty, and one that can't says so. The providers the migrators need still start, so the database must be reachable even then.
+With `-offline`, a migrator that can plan without a database plans every change as if the database were empty, and one that can't says so. Its fingerprint matches what `migrate apply` checks only for an empty database, so approve a plan made without the flag. The providers the migrators need still start, so the database must be reachable even then.
+
+Where the database is newer than the build and `tolerate_ahead` is set, `migrate apply` runs nothing; the plan says so.
 
 | Flag | Default | What it does |
 |---|---|---|
@@ -77,7 +79,7 @@ With `-offline`, a migrator that can plan without a database plans every change 
 | Exit code | When |
 |---|---|
 | `0` | Every migrator planned, and the policy allows every plan. |
-| `1` | The app didn't boot, a plan couldn't be made, a status couldn't be read, or the policy would refuse a plan. |
+| `1` | The app didn't boot or stop cleanly, a plan couldn't be made, a status couldn't be read, or the policy would refuse a plan. |
 
 ## migrate apply
 
@@ -89,9 +91,9 @@ Apply every migrator's pending changes, in order, each under its coordination lo
 
 The policy still applies: the risk ceiling, unknown risk and approved fingerprints refuse a plan here as they do at boot. The `mode` doesn't: `migrate apply` applies whatever it is.
 
-It waits for the lock as `lock_wait` says, and has no time limit of its own: SIGINT or SIGTERM cancels it. With `coord/local`, whose lock holds within one process, don't run it while a node applies at boot.
+It waits for the lock as `lock_wait` says, and has no time limit of its own: SIGINT or SIGTERM cancels it. With `coord/local`, whose lock holds within one process, nothing excludes another process: never run two at once, such as a retried release job beside the first, or one while a node applies at boot. It logs a warning saying so.
 
 | Exit code | When |
 |---|---|
-| `0` | Every migrator is applied, or had nothing pending. |
-| `1` | The app didn't boot, or an apply failed or was refused. |
+| `0` | Every migrator is applied, had nothing pending, or is ahead of the build where the policy tolerates that. |
+| `1` | The app didn't boot, an apply failed or was refused, or the app didn't stop cleanly, which can follow a finished apply: the report says what was applied. |

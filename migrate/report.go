@@ -80,6 +80,9 @@ func WritePlans(w io.Writer, plans []PlanReport) error {
 		for _, s := range steps {
 			fmt.Fprintf(&b, "  %s [%s] %s\n", s.ID, s.Risk, s.Description)
 		}
+		if p.AheadTolerated {
+			b.WriteString("  ahead: the database is newer than this build, which the policy tolerates, so apply runs nothing\n")
+		}
 		if p.StatusErr != nil {
 			fmt.Fprintf(&b, "  status unknown: %v\n", p.StatusErr)
 		}
@@ -105,6 +108,9 @@ func WriteApply(w io.Writer, reports []ApplyReport) error {
 		b.WriteString("\n")
 		for _, s := range r.Result.Applied {
 			fmt.Fprintf(&b, "  %s [%s]\n", s.ID, s.Risk)
+		}
+		if r.Result.Detail != "" {
+			fmt.Fprintf(&b, "  %s\n", r.Result.Detail)
 		}
 		for _, n := range r.Notes {
 			fmt.Fprintf(&b, "  note: %s\n", n)
