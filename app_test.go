@@ -468,14 +468,59 @@ func TestABackendWithOnlyAStopIsStopped(t *testing.T) {
 	if b.stops != 1 {
 		t.Fatalf("stopped %d times, want once", b.stops)
 	}
+
+	// It connected when it was made, so it is stopped without a start, too.
+	b = &stoppingBackend{Backend: local.New()}
+	app, err = galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Shutdown(context.Background()); err != nil || b.stops != 1 {
+		t.Fatalf("Shutdown before Start = %v, and stopped it %d times", err, b.stops)
+	}
+	b = &stoppingBackend{Backend: local.New()}
+	broken := galleon.ModuleFunc("broken", func(*galleon.Registry) error { return errors.New("broken") })
+	if _, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Modules(broken)); err == nil || b.stops != 1 {
+		t.Fatalf("New = %v, and stopped it %d times", err, b.stops)
+	}
+}
+
+// The backend stops last, and has time to even when those before it used up
+// the shutdown's.
+func TestTheBackendHasTimeToStop(t *testing.T) {
+	b := &stoppingBackend{Backend: local.New()}
+	mod := galleon.ModuleFunc("slow", func(r *galleon.Registry) error {
+		r.OnStop(func(ctx context.Context) error { <-ctx.Done(); return nil })
+		return nil
+	})
+	app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0), galleon.Modules(mod))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := app.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.stops != 1 || b.ctxErr != nil {
+		t.Fatalf("stopped %d times, with a context that had ended: %v", b.stops, b.ctxErr)
+	}
 }
 
 type stoppingBackend struct {
 	*local.Backend
-	stops int
+	stops  int
+	ctxErr error // of the context it was last stopped with
 }
 
-func (b *stoppingBackend) Stop(context.Context) error { b.stops++; return nil }
+func (b *stoppingBackend) Stop(ctx context.Context) error {
+	b.stops++
+	b.ctxErr = ctx.Err()
+	return nil
+}
 
 type failingBackend struct{ managedBackend }
 
