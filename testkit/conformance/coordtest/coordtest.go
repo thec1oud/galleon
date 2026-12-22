@@ -241,9 +241,11 @@ func expiry(t *testing.T, f Factory) {
 		t.Fatalf("Renew after expiry = %v, want ErrLeaseLost", err)
 	}
 	other := ns[len(ns)-1]
-	l2, ok, err := other.Locks().TryAcquire(ctx(t), "conformance/expiry", 5*time.Second)
-	if err != nil || !ok {
-		t.Fatalf("reacquire after expiry: ok=%v err=%v", ok, err)
+	// Lost closes before the key can be taken (rule 3), so a backend may
+	// free it a moment later: wait for it.
+	l2, err := other.Locks().Acquire(ctx(t), "conformance/expiry", 5*time.Second)
+	if err != nil {
+		t.Fatalf("reacquire after expiry: %v", err)
 	}
 	defer l2.Release(context.Background())
 	if l2.Token() <= l1.Token() {

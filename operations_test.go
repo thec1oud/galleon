@@ -342,6 +342,46 @@ func TestRateLimitKeyCanSkip(t *testing.T) {
 	}
 }
 
+// A backend whose counters hang is an outage like any other: the call goes
+// through, with a context that is still good.
+func TestAHangingBackendDoesNotHoldRateLimitedCalls(t *testing.T) {
+	limited := op.Unary[GreetIn, GreetOut]("greet.hello").Public().RateLimit(2, time.Hour).Timeout(30 * time.Second)
+	mod := opsModule(func(r *galleon.Registry) {
+		r.Operation(limited, func(ctx context.Context, in *GreetIn) (*GreetOut, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return greet(ctx, in)
+		})
+	})
+	app, err := galleon.New(append(base(mod), galleon.Coordination(hangingCounters{local.New()}))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+	x := galleon.MustResolve[*galleon.Operations](app).Lookup("greet.hello")
+	start := time.Now()
+	if _, err := x.Invoke(context.Background(), &op.Call{Desc: x.Desc, Input: &GreetIn{}, Request: &op.Request{Peer: "10.0.0.1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("the call was held for %s", d)
+	}
+}
+
+// hangingCounters is a backend whose counters answer only when the caller
+// gives up.
+type hangingCounters struct{ coord.Backend }
+
+func (b hangingCounters) Counters() coord.Counters { return b }
+func (hangingCounters) Add(ctx context.Context, _ string, _ int64, _ time.Duration) (int64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
 // noCounters is a backend that doesn't provide counters.
 type noCounters struct{ coord.Backend }
 

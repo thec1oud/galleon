@@ -3,6 +3,7 @@ package coordpg
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -106,8 +107,6 @@ func (l *listener) reset() {
 // reconcile listens on the wanted channels it doesn't, and stops listening
 // on the others, until nothing changed meanwhile.
 func (l *listener) reconcile(ctx context.Context, conn *pgx.Conn) error {
-	ctx, cancel := context.WithTimeout(ctx, listenerTimeout)
-	defer cancel()
 	for {
 		l.mu.Lock()
 		if !l.dirty {
@@ -130,15 +129,11 @@ func (l *listener) reconcile(ctx context.Context, conn *pgx.Conn) error {
 			}
 		}
 		l.mu.Unlock()
-		for _, ch := range on {
-			if _, err := conn.Exec(ctx, "LISTEN "+ident(ch)); err != nil {
-				return err
-			}
+		if err := execEach(ctx, conn, "LISTEN ", on); err != nil {
+			return err
 		}
-		for _, ch := range off {
-			if _, err := conn.Exec(ctx, "UNLISTEN "+ident(ch)); err != nil {
-				return err
-			}
+		if err := execEach(ctx, conn, "UNLISTEN ", off); err != nil {
+			return err
 		}
 		l.mu.Lock()
 		for _, ch := range on {
@@ -150,6 +145,24 @@ func (l *listener) reconcile(ctx context.Context, conn *pgx.Conn) error {
 		}
 		l.mu.Unlock()
 	}
+}
+
+// execEach runs verb on each channel, many in a round trip, so a node with
+// thousands of topics listens again soon after it reconnects.
+func execEach(ctx context.Context, conn *pgx.Conn, verb string, channels []string) error {
+	for part := range slices.Chunk(channels, 200) {
+		var sql strings.Builder
+		for _, ch := range part {
+			sql.WriteString(verb + ident(ch) + ";")
+		}
+		pctx, cancel := context.WithTimeout(ctx, listenerTimeout)
+		err := conn.PgConn().Exec(pctx, sql.String()).Close()
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (l *listener) run(ctx context.Context, conn *pgx.Conn) {

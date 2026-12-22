@@ -63,6 +63,9 @@ func (b *Backend) heartbeats(ctx context.Context) {
 	defer b.loops.Done()
 	t := time.NewTicker(b.cfg.Heartbeat)
 	defer t.Stop()
+	// Long enough for a slow database, and short enough for a second try
+	// before the membership expires when a connection has vanished.
+	timeout := max(b.cfg.Heartbeat, (b.cfg.FailureDetection-b.cfg.Heartbeat)/2)
 	failing := false
 	for {
 		select {
@@ -70,7 +73,7 @@ func (b *Backend) heartbeats(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		hctx, cancel := context.WithTimeout(ctx, b.cfg.Heartbeat)
+		hctx, cancel := context.WithTimeout(ctx, timeout)
 		err := b.heartbeat(hctx)
 		cancel()
 		switch {
