@@ -117,6 +117,18 @@ func New(l Lookup, opts ...Option) *Authenticator {
 
 func (a *Authenticator) Scheme() string { return a.scheme }
 
+// Validate checks that the authenticator has a lookup and a header, so that
+// one without fails boot.
+func (a *Authenticator) Validate() error {
+	if a.lookup == nil {
+		return errors.New("apikey: the lookup is nil")
+	}
+	if a.header == "" {
+		return errors.New("apikey: the header is empty")
+	}
+	return nil
+}
+
 // Authenticate looks up the request's key. A request without the header
 // has no credentials for it.
 func (a *Authenticator) Authenticate(ctx context.Context, r *op.Request) (security.Principal, error) {

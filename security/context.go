@@ -56,7 +56,9 @@ func (c contextData) ExpiresAt() time.Time   { return c.d.ExpiresAt }
 // principal is known. It must not do network I/O when the request carries a
 // valid proof of its context; one that must is Slow.
 type ContextResolver interface {
-	// Resolve returns the call's context, or nil for none. in has the
+	// Resolve returns the call's context, or nil for none. r is the call's
+	// request; for a call made in process from within another, as the same
+	// principal, it is the outer call's. in has the
 	// attributes of the providers the operation names, and no others. An
 	// errs.Error is returned to the caller as it is; any other error fails
 	// the call as Unavailable.
@@ -123,6 +125,10 @@ func Gather(ctx context.Context, in Inputs) (Attributes, error) {
 // "service" or "api_key") and its ID the principal's subject; an anonymous
 // caller has no context. Its attributes are those of the operation's
 // inputs, as Gather returns them.
+//
+// A subject is unique only within its issuer. An app whose authenticators
+// have more than one issuer for a kind of principal must not key data by the
+// context's ID alone: use the principal's Issuer too.
 //
 // With it, an operation that names contexts it accepts fails boot, since no
 // caller could prove one.

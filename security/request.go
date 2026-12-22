@@ -18,7 +18,8 @@ type state struct {
 	call      *op.Call
 	chain     []int // the indexes of the operation's authenticators
 	principal Principal
-	scheme    string // the scheme that authenticated it, if one did
+	origin    *op.Request // the request to resolve the context from
+	scheme    string      // the scheme that authenticated it, if one did
 	context   OperatingContext
 
 	mu    sync.Mutex // guards cache, and adding challenges to the response
@@ -42,15 +43,18 @@ func stateFrom(ctx context.Context) *state {
 
 // inherited returns the principal a call made in process with ctx runs as:
 // the one set with WithPrincipal since the call ctx belongs to began, or
-// else that call's. It returns nil if there is neither.
-func inherited(ctx context.Context) Principal {
+// else that call's. It returns nil if there is neither. A principal that
+// comes from the call brings the request its context is resolved from, so
+// the call made in process acts in the same context; another principal
+// doesn't get it.
+func inherited(ctx context.Context) (Principal, *op.Request) {
 	if p, _ := ctx.Value(principalKey{}).(Principal); p != nil {
-		return p
+		return p, nil
 	}
 	if st := stateFrom(ctx); st != nil {
-		return st.principal
+		return st.principal, st.origin
 	}
-	return nil
+	return nil, nil
 }
 
 // withState returns the context of the call st describes. It hides a
@@ -67,7 +71,9 @@ func withState(ctx context.Context, st *state) context.Context {
 // galleon.Operations.Call makes them: such a call runs as p, and is
 // authorized as p, instead of authenticating a request. A nil p is the
 // anonymous principal. Without it, a call made in process from within
-// another call runs as that call's principal.
+// another call runs as that call's principal, in the context that call's
+// request resolves to. As another principal, a call's context comes from the
+// principal alone, since it has no request.
 //
 // It affects only the calls made with the context. Within a call, Caller,
 // Can, Require and CanEach still answer for the call itself.
@@ -90,7 +96,7 @@ func Caller(ctx context.Context) Principal {
 	if st := stateFrom(ctx); st != nil {
 		return st.principal
 	}
-	if p := inherited(ctx); p != nil {
+	if p, _ := inherited(ctx); p != nil {
 		return p
 	}
 	return Anonymous()

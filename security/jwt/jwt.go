@@ -14,9 +14,9 @@
 // its iss, aud, exp and nbf claims hold, with a bounded allowance for clock
 // skew. The issuer's keys are fetched at start, found through OpenID
 // Connect discovery unless jwks_url names them, and refreshed in the
-// background. A token no known key verifies triggers a refresh too, at most
-// one a minute, which the requests that need it share, so the issuer can
-// rotate keys without failing a burst of requests.
+// background. A token no known key verifies triggers a refresh too, which the
+// requests that need it share, and at most one every few seconds, so the
+// issuer can rotate keys without failing a burst of requests.
 package jwt
 
 import (
@@ -155,7 +155,8 @@ func WithHTTPClient(c *http.Client) Option { return func(a *Authenticator) { a.h
 // issuer adds an Authenticator made with New under another scheme, and each
 // operation names the one it accepts with Schemes: both read the
 // Authorization header, so on an operation that accepts both, the first
-// rejects the second's tokens.
+// rejects the second's tokens. Two issuers may give one subject to different
+// people, so such an app must identify users by issuer and subject.
 func WithScheme(s string) Option { return func(a *Authenticator) { a.scheme = s } }
 
 // Bearer returns a security module option that authenticates bearer tokens
@@ -165,17 +166,8 @@ func Bearer(opts ...Option) security.Option {
 	return func(s *security.Setup) {
 		r := s.Registry()
 		cfg := galleon.Config[Config](r, "jwt")
-		var a *Authenticator
-		r.Gate("jwt keys", func(context.Context) error {
-			if a == nil {
-				return errors.New("jwt: not started")
-			}
-			return a.Ready()
-		})
 		s.Apply(security.AuthenticateWith(schemeOf(opts), func(c clock.Clock, log *slog.Logger) (security.Authenticator, error) {
-			var err error
-			a, err = New(*cfg, append([]Option{WithClock(c), WithLogger(log)}, opts...)...)
-			return a, err
+			return New(*cfg, append([]Option{WithClock(c), WithLogger(log)}, opts...)...)
 		}))
 	}
 }
@@ -208,6 +200,7 @@ type Authenticator struct {
 
 	demandMu   sync.Mutex
 	demand     *demand   // the fetch on demand in progress, if any
+	lastDemand *demand   // the last one finished
 	nextDemand time.Time // when the next may start, by the monotonic clock
 
 	lifeMu sync.Mutex
@@ -217,14 +210,15 @@ type Authenticator struct {
 }
 
 // demand is a fetch that tokens no known key verifies are waiting for.
-type demand struct{ done chan struct{} }
+type demand struct {
+	done chan struct{}
+	err  error // why it failed; set before done closes
+}
 
-// demandCooldown bounds how often such tokens can trigger a fetch, and
-// demandRetry how soon they can after one failed.
-const (
-	demandCooldown = time.Minute
-	demandRetry    = 5 * time.Second
-)
+// demandCooldown bounds how often such tokens can trigger a fetch. Anyone can
+// send one, so it is also the longest a forger can delay a new key: short,
+// but long enough to spare the issuer.
+const demandCooldown = 5 * time.Second
 
 // maxTokenSize bounds a token's length, and maxDocSize a fetched document's.
 const (
@@ -371,34 +365,32 @@ func (a *Authenticator) refreshLoop(ctx context.Context, done chan struct{}) {
 }
 
 // refreshOnDemand fetches the key set for a token no known key verifies,
-// unless one was fetched for another such token within the cooldown, and
-// waits for it. Requests share one fetch, and it doesn't end with the
-// request that started it: a client that disconnects must not spend the
-// cooldown without getting the keys.
+// and waits for it. Within the cooldown it answers as the last such fetch
+// did instead. Requests share one fetch, and it doesn't end with the request
+// that started it: a client that disconnects must not spend the cooldown
+// without getting the keys. It returns why the fetch failed, or the
+// context's error.
 func (a *Authenticator) refreshOnDemand(ctx context.Context) error {
 	a.demandMu.Lock()
 	d := a.demand
+	if d == nil && time.Now().Before(a.nextDemand) {
+		d = a.lastDemand
+	}
 	if d == nil {
-		if time.Now().Before(a.nextDemand) {
-			a.demandMu.Unlock()
-			return nil
-		}
+		d = &demand{done: make(chan struct{})}
+		a.demand = d
 		a.lifeMu.Lock()
 		life := a.life
 		a.lifeMu.Unlock()
 		if life == nil {
 			life = context.Background()
 		}
-		d = &demand{done: make(chan struct{})}
-		a.demand = d
 		go func() {
-			cooldown := demandCooldown
-			if err := a.refresh(life); err != nil {
-				cooldown = demandRetry
-				a.log.Warn("jwt: fetching the issuer's keys for an unknown key failed", "issuer", a.cfg.Issuer, "error", err)
+			if d.err = a.refresh(life); d.err != nil {
+				a.log.Warn("jwt: fetching the issuer's keys for an unknown key failed", "issuer", a.cfg.Issuer, "error", d.err)
 			}
 			a.demandMu.Lock()
-			a.demand, a.nextDemand = nil, time.Now().Add(cooldown)
+			a.demand, a.lastDemand, a.nextDemand = nil, d, time.Now().Add(demandCooldown)
 			a.demandMu.Unlock()
 			close(d.done)
 		}()
@@ -406,7 +398,7 @@ func (a *Authenticator) refreshOnDemand(ctx context.Context) error {
 	a.demandMu.Unlock()
 	select {
 	case <-d.done:
-		return nil
+		return d.err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -566,7 +558,8 @@ func (a *Authenticator) Verify(ctx context.Context, token string) (security.Prin
 // tries any new ones: the token may be signed with a key the issuer has just
 // rotated in, whether or not the issuer gave it a kid of its own.
 func (a *Authenticator) checkSignature(ctx context.Context, alg, kid string, input, sig []byte) error {
-	var tried uint64 // the generation of the keys already tried
+	var tried uint64   // the generation of the keys already tried
+	var fetchErr error // why the keys couldn't be fetched again
 	for attempt := 0; ; attempt++ {
 		a.mu.RLock()
 		keys, loaded, gen := a.keys, a.loaded, a.gen
@@ -581,18 +574,20 @@ func (a *Authenticator) checkSignature(ctx context.Context, alg, kid string, inp
 				}
 			}
 		}
-		tried = gen
 		if attempt == 0 && a.cfg.JWKS == "" {
-			if err := a.refreshOnDemand(ctx); err != nil {
-				return errs.From(err)
+			if fetchErr = a.refreshOnDemand(ctx); ctx.Err() != nil {
+				return errs.From(ctx.Err())
 			}
+			tried = gen
 			continue
 		}
 		switch {
-		case !loaded:
-			return errs.New(errs.Unavailable, security.CodeUnavailable, "the token issuer's keys aren't available")
-		case slices.ContainsFunc(keys, candidate):
+		case loaded && slices.ContainsFunc(keys, candidate):
 			return security.InvalidCredentials("the bearer token's signature doesn't verify", errSignature)
+		case !loaded || (fetchErr != nil && gen == tried):
+			// The key may be a new one of the issuer's, so the token can't be
+			// called invalid.
+			return errs.Wrap(fetchErr, errs.Unavailable, security.CodeUnavailable, "the token issuer's keys aren't available")
 		}
 		return security.InvalidCredentials("the bearer token is signed with an unknown key", fmt.Errorf("no key with kid %q for %s", kid, alg))
 	}

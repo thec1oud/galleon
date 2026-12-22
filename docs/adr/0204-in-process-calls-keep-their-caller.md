@@ -19,6 +19,10 @@ that arrived over the network.
   `Operations.Call` makes it) or `job`, runs as the principal of the call it
   was made from, or the one set with `security.WithPrincipal` for it, which
   wins. It is still authorized as that principal at every stage.
+- A call that keeps its caller keeps its **operating context** too: the
+  resolver gets the outer call's request, so a context named in a header
+  carries over. A principal set with `security.WithPrincipal` doesn't get
+  that request, since it isn't the one who sent it.
 - `security.WithPrincipal` affects only the calls made with the context it
   returns, never the call it is used in.
 - A call that arrives over a network, over HTTP or RPC, **always**

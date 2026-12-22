@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -116,6 +117,7 @@ func (s *Setup) addAuth(p *part) {
 			return
 		}
 	}
+	s.validate(p)
 	s.auths = append(s.auths, p)
 }
 
@@ -195,6 +197,7 @@ func (s *Setup) addProvider(p *part) {
 			return
 		}
 	}
+	s.validate(p)
 	s.providers = append(s.providers, p)
 }
 
@@ -286,6 +289,12 @@ func (s *Setup) ctorPart(kind, name string, want reflect.Type, ctor any, site st
 // scheme no authenticator has, accepts contexts without a resolver set,
 // names a provider the module doesn't have, needs a decision without a
 // decider set, or names a resource ID field its input lacks.
+//
+// A part with a method Start(context.Context) error, Stop(context.Context)
+// error or Ready() error takes part in the app's lifecycle: the module starts
+// and stops it, and the node isn't ready until it is. A part whose
+// constructor only passes on a value it was given isn't started or stopped,
+// since that belongs to whoever provided the value.
 func Module(opts ...Option) galleon.Module {
 	return galleon.ModuleFunc("security", func(r *galleon.Registry) error {
 		s := &Setup{r: r, obligations: map[string]ObligationFunc{}}
@@ -295,6 +304,7 @@ func Module(opts ...Option) galleon.Module {
 		}
 		m := &module{setup: s}
 		galleon.Provide[*engine](r, m.constructor())
+		r.Gate("security", m.ready)
 		r.PrepareStage(op.StageAuthenticate, m.prepareAuthenticate)
 		r.PrepareStage(op.StageResolveContext, m.prepareResolve)
 		r.PrepareStage(op.StageGate, m.prepareGate)
@@ -365,6 +375,8 @@ func (m *module) build(args []reflect.Value, index map[reflect.Type]int) (*engin
 	var errs []error
 	value := func(p *part) any {
 		if !p.ctor.IsValid() {
+			e.started = append(e.started, p.value)
+			e.parts = append(e.parts, p.value)
 			return p.value
 		}
 		in := make([]reflect.Value, p.ctor.Type().NumIn())
@@ -387,6 +399,12 @@ func (m *module) build(args []reflect.Value, index map[reflect.Type]int) (*engin
 				return nil
 			}
 		}
+		// A part passed in is started by whoever provided it: by the app, if
+		// a module constructed it.
+		if !slices.ContainsFunc(in, func(a reflect.Value) bool { return same(a.Interface(), v) }) {
+			e.started = append(e.started, v)
+		}
+		e.parts = append(e.parts, v)
 		return v
 	}
 	for _, p := range s.auths {
@@ -405,7 +423,6 @@ func (m *module) build(args []reflect.Value, index map[reflect.Type]int) (*engin
 		} else {
 			e.challenges = append(e.challenges, "")
 		}
-		e.started = append(e.started, a)
 	}
 	e.providers[InputRequest] = requestProvider{}
 	e.providers[InputTime] = timeProvider{clock: e.clock}
@@ -420,13 +437,11 @@ func (m *module) build(args []reflect.Value, index map[reflect.Type]int) (*engin
 			continue
 		}
 		e.providers[p.name] = cp
-		e.started = append(e.started, cp)
 	}
 	e.resolver = ContextResolver(IdentityResolver{})
 	if s.resolver != nil {
 		if v := value(s.resolver); v != nil {
 			e.resolver = v.(ContextResolver)
-			e.started = append(e.started, v)
 			if sl, ok := v.(Slow); ok && sl.Slow() {
 				e.log.Info("security: the context resolver may do I/O on every call", "resolver", fmt.Sprintf("%T", v))
 			}
@@ -435,7 +450,6 @@ func (m *module) build(args []reflect.Value, index map[reflect.Type]int) (*engin
 	if s.decider != nil {
 		if v := value(s.decider); v != nil {
 			e.decider = v.(Decider)
-			e.started = append(e.started, v)
 		}
 	}
 	if len(errs) > 0 {
