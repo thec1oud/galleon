@@ -934,26 +934,18 @@ func TestIsolation(t *testing.T) {
 	}
 }
 
-// A pool with no connection to spare for renewing leases is refused, and in
-// the smallest one allowed, what waits in the database leaves one.
-func TestASmallPoolStillRenewsLeases(t *testing.T) {
+// Calls that wait in the database can take the whole pool, and leases are
+// still renewed.
+func TestAFullPoolStillRenewsLeases(t *testing.T) {
 	u, err := url.Parse(testkit.PackageDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	dsn := func(conns string) string {
-		q := u.Query()
-		q.Set("pool_max_conns", conns)
-		v := *u
-		v.RawQuery = q.Encode()
-		return v.String()
-	}
+	q := u.Query()
+	q.Set("pool_max_conns", "1")
+	u.RawQuery = q.Encode()
 	schema := store(t)
-	err = coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: dsn("1"), Schema: schema})).Start(ctx(t))
-	if err == nil || !strings.Contains(err.Error(), "at least 2 connections") {
-		t.Fatalf("Start with one connection = %v", err)
-	}
-	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: dsn("2"), Schema: schema}))
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: u.String(), Schema: schema}))
 	if err := b.Start(ctx(t)); err != nil {
 		t.Fatal(err)
 	}
@@ -1034,6 +1026,8 @@ func TestACounterSurvivesTheClockBeingSetBack(t *testing.T) {
 	}
 	add(1)
 	add(2)
+	shift(1) // the clock was set back by a moment, over a window's start
+	add(3)
 	shift(4)
 	add(1)
 	add(2)

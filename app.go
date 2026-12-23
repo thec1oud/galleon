@@ -634,14 +634,12 @@ func (a *App) stopAll(ctx context.Context, backendTime time.Duration) error {
 const backendStopTime = 5 * time.Second
 
 // backendTime is backendStopTime, or less if a shutdown that begins with ctx
-// has less for everything.
+// has less for everything. One that begins with a ctx that has ended, as the
+// one that told the app to stop has, sets no limit.
 func (a *App) backendTime(ctx context.Context) time.Duration {
 	least := min(backendStopTime, a.settings.stopTimeout)
-	if d, ok := ctx.Deadline(); ok {
+	if d, ok := ctx.Deadline(); ok && ctx.Err() == nil {
 		least = min(least, time.Until(d))
-	}
-	if ctx.Err() != nil {
-		return 0
 	}
 	return least
 }
@@ -653,7 +651,7 @@ func (a *App) stopBackend(ctx context.Context, least time.Duration) error {
 	if !ok {
 		return nil
 	}
-	if d, ok := ctx.Deadline(); least > 0 && (ctx.Err() != nil || ok && time.Until(d) < least) {
+	if d, ok := ctx.Deadline(); ctx.Err() != nil || ok && time.Until(d) < least {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), least)
 		defer cancel()
@@ -672,7 +670,7 @@ func (a *App) stopUnstartedBackend(ctx context.Context) error {
 	if _, ok := a.backend.(Starter); ok {
 		return nil
 	}
-	return a.stopBackend(ctx, 0)
+	return a.stopBackend(ctx, a.backendTime(ctx))
 }
 
 func (a *App) runHook(ctx context.Context, h hook, kind string) error {

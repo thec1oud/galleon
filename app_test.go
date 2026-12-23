@@ -508,6 +508,26 @@ func TestTheBackendHasTimeToStop(t *testing.T) {
 	if b.stops != 1 || b.ctxErr != nil {
 		t.Fatalf("stopped %d times, with a context that had ended: %v", b.stops, b.ctxErr)
 	}
+
+	// So it has when the shutdown begins with the context that ended the app.
+	for _, start := range []bool{true, false} {
+		b := &stoppingBackend{Backend: local.New()}
+		app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if start {
+			if err := app.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = app.Shutdown(ended)
+		if b.stops != 1 || b.ctxErr != nil {
+			t.Fatalf("started %v: stopped %d times, with a context that had ended: %v", start, b.stops, b.ctxErr)
+		}
+	}
 }
 
 type stoppingBackend struct {

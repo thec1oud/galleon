@@ -45,7 +45,9 @@ create the schema while others starting at the same time wait.
 ## Consequences
 
 - Leases use the shared pool. Holding a thousand leases costs a thousand
-  rows, not a thousand connections.
+  rows, not a thousand connections. Renewals, releases and heartbeats go
+  over two connections each node keeps for them, so calls that fill the pool
+  can't cost it its leases.
 - The TTL is enforced on the database's clock, so a frozen or partitioned
   holder can't block a key past it, and nodes' clocks needn't agree.
 - A crashed holder's key frees when its TTL runs out, not the moment its
