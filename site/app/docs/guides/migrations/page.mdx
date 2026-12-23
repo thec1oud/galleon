@@ -113,7 +113,7 @@ notes: 2 step(s), max risk caution, fingerprint aeba9062426a4f9383ab70aa950f722a
   0002_index_notes_title [caution] 0002_index_notes_title.sql (outside a transaction)
 ```
 
-It exits 1 if a plan couldn't be made, the database's status couldn't be read, or the policy would refuse the plan, so CI stops there. Review the steps, then record the approval where your deploy reads it, such as a protected variable in your pipeline.
+It exits 1 if a plan couldn't be made, the database's status couldn't be read, or the policy would refuse the plan, so CI stops there. Review the steps, then record the approval where your deploy reads it, such as a protected variable in your pipeline. Give it to the release step only: with the last release's approval set, `migrate plan` judges the new plan against it, and exits 1 with `migrate.fingerprint_mismatch`.
 
 ## Deploy the approved plan
 
@@ -185,7 +185,7 @@ func notes(dsn string, files fs.FS, args ...string) (string, int) {
 }
 ```
 
-`migrate apply` holds the coordination lock, as an apply at boot does. With today's only backend, `coord/local`, that lock holds within one process, so don't run the release step while a node applies at boot. With a cluster backend, which isn't built yet, they exclude each other.
+`migrate apply` holds the coordination lock, as an apply at boot does. With today's only backend, `coord/local`, that lock holds within one process, so nothing excludes two processes, and `migrate apply` logs a warning saying so. Run one apply at a time: never the release step while a node applies at boot, and never two release steps at once. Make your pipeline run one deploy at a time, and wait for a cancelled job to stop before you retry it. An overlap can record an interrupted `CREATE INDEX CONCURRENTLY` as applied while its index is invalid. With a cluster backend, which isn't built yet, applies exclude each other.
 
 ### Or apply at boot
 

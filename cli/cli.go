@@ -32,8 +32,9 @@ import (
 const (
 	// ExitOK: the command did what it was asked.
 	ExitOK = 0
-	// ExitFailed: the app didn't boot, or the command failed, was refused
-	// by the policy, or found a migrator not ready.
+	// ExitFailed: the app didn't boot or didn't stop cleanly, or the
+	// command failed, was refused by the policy, or found a migrator not
+	// ready.
 	ExitFailed = 1
 	// ExitUsage: the command line is wrong. Usage goes to stderr.
 	ExitUsage = 2
@@ -127,10 +128,10 @@ var commands = []*command{
 		Command: Command{
 			Name:    "migrate status",
 			Summary: "Print each migrator's status: its state, whether the policy counts it ready, its drift and its background tasks.",
-			Doc:     "Reads the database and changes nothing. It exits 1 when any migrator isn't ready, so a deploy can check the schema before it sends traffic.",
+			Doc:     "Reads the database and changes nothing. It exits 1 when any migrator isn't ready, so a deploy can check the schema before it sends traffic. Drift is printed, but doesn't make an up-to-date migrator unready; a verification that couldn't finish exits 1.",
 			Exits: []Exit{
-				{ExitOK, "every migrator is ready"},
-				{ExitFailed, "the app didn't boot, a status couldn't be read, or a migrator isn't ready"},
+				{ExitOK, "every migrator is ready, and everything asked of it could be read"},
+				{ExitFailed, "the app didn't boot or stop cleanly, a migrator isn't ready, or its status, drift or background tasks couldn't be read"},
 			},
 		},
 		run: migrateStatus,
@@ -141,10 +142,11 @@ var commands = []*command{
 			Args:    "[-offline]",
 			Summary: "Print what migrate apply would do: each migrator's pending steps, their risks, the plan's fingerprint, and whether the policy would refuse it.",
 			Doc: "It changes nothing. Approve a plan by pinning its fingerprint in the `migrate` section's `approve` key, or `<APP>_MIGRATE_APPROVE`, as `name=fingerprint` pairs.\n\n" +
-				"With `-offline`, a migrator that can plan without a database plans every change as if the database were empty, and one that can't says so. The providers the migrators need still start, so the database must be reachable even then.",
+				"With `-offline`, a migrator that can plan without a database plans every change as if the database were empty, and one that can't says so. Its fingerprint matches what `migrate apply` checks only for an empty database, so approve a plan made without the flag. The providers the migrators need still start, so the database must be reachable even then.\n\n" +
+				"Where the database is newer than the build and `tolerate_ahead` is set, `migrate apply` runs nothing; the plan says so.",
 			Exits: []Exit{
 				{ExitOK, "every migrator planned, and the policy allows every plan"},
-				{ExitFailed, "the app didn't boot, a plan couldn't be made, a status couldn't be read, or the policy would refuse a plan"},
+				{ExitFailed, "the app didn't boot or stop cleanly, a plan couldn't be made, a status couldn't be read, or the policy would refuse a plan"},
 			},
 		},
 		flags: func(fs *flag.FlagSet, v *values) {
@@ -157,10 +159,10 @@ var commands = []*command{
 			Name:    "migrate apply",
 			Summary: "Apply every migrator's pending changes, in order, each under its coordination lock, and stop at the first failure.",
 			Doc: "The policy still applies: the risk ceiling, unknown risk and approved fingerprints refuse a plan here as they do at boot. The `mode` doesn't: `migrate apply` applies whatever it is.\n\n" +
-				"It waits for the lock as `lock_wait` says, and has no time limit of its own: SIGINT or SIGTERM cancels it. With `coord/local`, whose lock holds within one process, don't run it while a node applies at boot.",
+				"It waits for the lock as `lock_wait` says, and has no time limit of its own: SIGINT or SIGTERM cancels it. With `coord/local`, whose lock holds within one process, nothing excludes another process: never run two at once, such as a retried release job beside the first, or one while a node applies at boot. It logs a warning saying so.",
 			Exits: []Exit{
-				{ExitOK, "every migrator is applied, or had nothing pending"},
-				{ExitFailed, "the app didn't boot, or an apply failed or was refused"},
+				{ExitOK, "every migrator is applied, had nothing pending, or is ahead of the build where the policy tolerates that"},
+				{ExitFailed, "the app didn't boot, an apply failed or was refused, or the app didn't stop cleanly, which can follow a finished apply: the report says what was applied"},
 			},
 		},
 		run: migrateApply,
@@ -172,7 +174,7 @@ var commands = []*command{
 func ExitCodes() []Exit {
 	return []Exit{
 		{ExitOK, "the command did what it was asked"},
-		{ExitFailed, "the app didn't boot, or the command failed, was refused by the policy, or found a migrator not ready"},
+		{ExitFailed, "the app didn't boot or stop cleanly, or the command failed, was refused by the policy, or found a migrator not ready"},
 		{ExitUsage, "the command line is wrong; usage goes to stderr"},
 	}
 }
@@ -375,13 +377,29 @@ func migrateStatus(ctx context.Context, e *env) int {
 		if err := migrate.WriteStatus(e.stdout, reports); err != nil {
 			return ExitFailed, err
 		}
+		var failed []string
+		code := ExitOK
 		for _, r := range reports {
 			if r.Err != nil || r.Ready != nil {
-				return ExitFailed, nil
+				code = ExitFailed
+			}
+			if unread(r) {
+				failed = append(failed, r.Name)
 			}
 		}
-		return ExitOK, nil
+		if len(failed) > 0 {
+			fmt.Fprintf(e.stderr, "migrate status: %s couldn't be read in full; the report above says why\n", strings.Join(failed, ", "))
+			return ExitFailed, nil
+		}
+		return code, nil
 	})
+}
+
+// unread reports whether part of r couldn't be read, such as when the
+// command was cancelled: what it doesn't say may be a problem.
+func unread(r migrate.Report) bool {
+	return r.Err != nil || r.DriftErr != nil || r.BackgroundErr != nil ||
+		slices.ContainsFunc(r.Background, func(t migrate.TaskReport) bool { return t.Err != nil })
 }
 
 func migratePlan(ctx context.Context, e *env) int {

@@ -61,8 +61,10 @@
 // refused whatever its token (CodeStaleEpoch), so the old process can't take
 // the row back. Epochs aren't ordered otherwise: the first lease of an epoch
 // the row hasn't seen wins it. A cluster backend keeps one epoch for good;
-// the in-process backend, whose epoch is per process, serves a single node,
-// which the kernel's multi-node check enforces. Its random epochs can't be
+// the in-process backend, whose epoch is per process, serves a single node.
+// The kernel's multi-node check refuses it to several nodes, but can't see a
+// second process, such as a migrate apply command beside a node or another
+// command: run one at a time. Its random epochs can't be
 // ordered, so if a process paused before a restart resumes and raises the
 // fence after the new process has, the new process is refused
 // (CodeStaleEpoch) until it restarts with a fresh epoch: nothing is applied

@@ -570,6 +570,11 @@ func (a *App) withMigrations(ctx context.Context, fn func(ctx context.Context, m
 	}
 	// No gate is polled here, so an apply has none to refresh.
 	a.migrations.handle.set(runner, func(context.Context) {})
+	if caps := a.backend.Capabilities(); caps.Scope == coord.ScopeProcess {
+		a.migrations.handle.warnApply(func(ctx context.Context) {
+			a.log.WarnContext(ctx, "the migration lock holds within this process only: make sure no other process, such as a node or another migrate apply, is applying migrations", "backend", caps.Name)
+		})
+	}
 	a.mu.Lock()
 	a.migratorsUp = true // Resolve may now read what started
 	a.mu.Unlock()
@@ -671,12 +676,20 @@ type Migrations struct {
 	mu      sync.Mutex
 	runner  *migrate.Runner
 	refresh func(ctx context.Context) // rereads every gate
+	warn    func(ctx context.Context) // before an apply; nil outside WithMigrations
 }
 
 func (m *Migrations) set(r *migrate.Runner, refresh func(ctx context.Context)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.runner, m.refresh = r, refresh
+}
+
+// warnApply has Apply call warn before it applies anything.
+func (m *Migrations) warnApply(warn func(ctx context.Context)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.warn = warn
 }
 
 // Runner returns the app's migration runner, or an error when the app has
@@ -715,6 +728,12 @@ func (m *Migrations) Apply(ctx context.Context) ([]migrate.ApplyReport, error) {
 	r, err := m.Runner()
 	if err != nil {
 		return nil, err
+	}
+	m.mu.Lock()
+	warn := m.warn
+	m.mu.Unlock()
+	if warn != nil {
+		warn(ctx)
 	}
 	reps, err := r.Apply(ctx)
 	m.mu.Lock()
