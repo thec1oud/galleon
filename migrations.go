@@ -529,7 +529,7 @@ func (a *App) WithMigrations(ctx context.Context, fn func(ctx context.Context, m
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.settings.stopTimeout)
 		defer cancel()
-		if serr := a.stopAll(stopCtx); serr != nil {
+		if serr := a.stopAll(stopCtx, a.backendTime(stopCtx)); serr != nil {
 			err = errors.Join(err, serr)
 		}
 		if terr := shutdownTelemetry(stopCtx, &a.settings); terr != nil {
