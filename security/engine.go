@@ -167,6 +167,13 @@ func (e *engine) authenticate(ctx context.Context, st *state) (Principal, error)
 				e.log.DebugContext(ctx, "security: credentials refused", "operation", st.call.Desc.ID, "scheme", e.auths[i].Scheme(), "error", err)
 				return nil, err
 			}
+			if ee != nil && ee.Kind == errs.Unavailable && ctx.Err() == nil {
+				// The authenticator knows it is cut off, and reports that
+				// itself. Anyone can send credentials, so an error logged for
+				// each would let them flood the log for as long as it lasts.
+				e.log.DebugContext(ctx, "security: authentication is unavailable, so the call is denied", "operation", st.call.Desc.ID, "scheme", e.auths[i].Scheme(), "error", err)
+				return nil, errs.Wrap(err, errs.Unavailable, CodeUnavailable, "authentication is unavailable")
+			}
 			return nil, e.unavailable(ctx, "authentication", st.call, fmt.Errorf("scheme %q: %w", e.auths[i].Scheme(), err))
 		case IsAnonymous(p):
 			continue // as no credentials

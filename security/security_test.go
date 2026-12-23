@@ -1,8 +1,10 @@
 package security_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -796,5 +798,27 @@ func TestANestedCallKeepsTheOperatingContext(t *testing.T) {
 	}
 	if errs.From(asSvc).Code != security.CodeContextNotAccepted {
 		t.Fatalf("another principal got the caller's context: %v", asSvc)
+	}
+}
+
+type cutOffAuth struct{ headerAuth }
+
+func (cutOffAuth) Authenticate(context.Context, *op.Request) (security.Principal, error) {
+	return nil, errs.New(errs.Unavailable, "idp.down", "the identity provider is down")
+}
+
+// While an authenticator is cut off, credentials anyone can send don't each
+// log an error.
+func TestAnAuthenticatorsOutageDoesntFloodTheLog(t *testing.T) {
+	var log bytes.Buffer
+	app, err := newApp(t, galleon.Logger(slog.New(slog.NewTextHandler(&log, nil))),
+		galleon.Modules(security.Module(security.Authenticate(cutOffAuth{headerAuth{"test"}}), security.Decide(roles)), notesModule(publicNote)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, _ = call(galleon.MustResolve[*galleon.Operations](app), "notes.public", &NoteIn{}, nil)
+	wantCode(t, err, errs.Unavailable, security.CodeUnavailable)
+	if strings.Contains(log.String(), "level=ERROR") {
+		t.Fatal(log.String())
 	}
 }

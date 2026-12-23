@@ -14,6 +14,8 @@ const (
 	// InputRequest supplies what the transport knows of the call: "ip",
 	// the caller's address, empty if unknown; "user_agent"; "transport",
 	// such as "http" or "rpc"; and "binding", such as "POST /orders".
+	// For a call made in process from within another, as the same principal,
+	// they describe the outer call.
 	InputRequest = "request"
 	// InputTime supplies "now", the app clock's time, in UTC.
 	InputTime = "time"

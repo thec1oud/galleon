@@ -147,7 +147,9 @@ type Authenticator interface {
 	// errs.Error, such as InvalidCredentials returns, when it carries some
 	// that don't verify; no other scheme is tried after that. Any other
 	// error means the authenticator couldn't decide, and the call fails as
-	// Unavailable.
+	// Unavailable. The module logs it as an error, unless it is itself an
+	// Unavailable errs.Error, which it takes the authenticator to have
+	// reported.
 	Authenticate(ctx context.Context, r *op.Request) (Principal, error)
 }
 

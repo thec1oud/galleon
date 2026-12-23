@@ -294,7 +294,9 @@ func (s *Setup) ctorPart(kind, name string, want reflect.Type, ctor any, site st
 // error or Ready() error takes part in the app's lifecycle: the module starts
 // and stops it, and the node isn't ready until it is. A part whose
 // constructor only passes on a value it was given isn't started or stopped,
-// since that belongs to whoever provided the value.
+// since that belongs to whoever provided the value: the app does it for a
+// value it constructed, with galleon.Provide, but not for one given to
+// galleon.Supply, which is passed to Authenticate or Decide instead.
 func Module(opts ...Option) galleon.Module {
 	return galleon.ModuleFunc("security", func(r *galleon.Registry) error {
 		s := &Setup{r: r, obligations: map[string]ObligationFunc{}}
