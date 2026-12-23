@@ -33,7 +33,7 @@ const (
 	FilterAlways                 // matches everything
 	FilterAnd                    // all of Args match
 	FilterOr                     // any of Args match
-	FilterNot                    // Args[0] doesn't match
+	FilterNot                    // Args[0] is false, not merely unknown
 	FilterEq                     // the attribute Field equals Value
 	FilterIn                     // the attribute Field equals one of Values
 )
@@ -59,64 +59,63 @@ func In(field string, values ...any) Filter {
 	return Filter{Op: FilterIn, Field: field, Values: values}
 }
 
-// Match reports whether a resource with attrs matches f. A missing
-// attribute equals nothing. A malformed filter, such as a FilterNot without
-// exactly one argument, matches nothing.
-func (f Filter) Match(attrs Attributes) bool {
+// Match reports whether a resource with attrs matches f. As in SQL, a
+// comparison that can't be made is neither true nor false but unknown, and
+// so is its negation, so neither Eq nor Not(Eq) matches a resource without
+// the attribute, one whose value is nil, or one whose value is of another Go
+// type, as an int and an int64 are. A malformed filter, such as a FilterNot
+// without exactly one argument, is unknown too. Match reports true only for
+// a filter that is true.
+func (f Filter) Match(attrs Attributes) bool { return f.eval(attrs) == yes }
+
+// truth is a filter's value: SQL's three-valued logic.
+type truth int8
+
+const (
+	no      truth = -1
+	unknown truth = 0
+	yes     truth = 1
+)
+
+func (f Filter) eval(attrs Attributes) truth {
 	switch f.Op {
+	case FilterNever:
+		return no
 	case FilterAlways:
-		return true
-	case FilterAnd:
-		for _, a := range f.Args {
-			if !a.Match(attrs) {
-				return false
+		return yes
+	case FilterAnd, FilterOr:
+		if len(f.Args) == 0 {
+			return unknown
+		}
+		t := f.Args[0].eval(attrs)
+		for _, a := range f.Args[1:] {
+			if f.Op == FilterAnd {
+				t = min(t, a.eval(attrs))
+			} else {
+				t = max(t, a.eval(attrs))
 			}
 		}
-		return len(f.Args) > 0
-	case FilterOr:
-		for _, a := range f.Args {
-			if a.Match(attrs) {
-				return true
-			}
-		}
+		return t
 	case FilterNot:
-		return len(f.Args) == 1 && f.Args[0].valid() && !f.Args[0].Match(attrs)
+		if len(f.Args) == 1 {
+			return -f.Args[0].eval(attrs)
+		}
 	case FilterEq:
-		v, ok := attrs.Get(f.Field)
-		return ok && equal(v, f.Value)
+		if v, ok := attrs.Get(f.Field); ok {
+			return equal(v, f.Value)
+		}
 	case FilterIn:
 		v, ok := attrs.Get(f.Field)
-		if !ok {
-			return false
+		if !ok || v == nil {
+			return unknown
 		}
+		t := no
 		for _, x := range f.Values {
-			if equal(v, x) {
-				return true
-			}
+			t = max(t, equal(v, x))
 		}
+		return t
 	}
-	return false
-}
-
-// valid reports whether f and every filter in it are well formed, so that
-// negating it is sound.
-func (f Filter) valid() bool {
-	switch f.Op {
-	case FilterNever, FilterAlways:
-		return true
-	case FilterAnd, FilterOr:
-		for _, a := range f.Args {
-			if !a.valid() {
-				return false
-			}
-		}
-		return f.Op == FilterOr || len(f.Args) > 0
-	case FilterNot:
-		return len(f.Args) == 1 && f.Args[0].valid()
-	case FilterEq, FilterIn:
-		return f.Field != ""
-	}
-	return false
+	return unknown
 }
 
 func (f Filter) String() string {
@@ -150,20 +149,24 @@ func (f Filter) String() string {
 	return fmt.Sprintf("filter(%d)", f.Op)
 }
 
-// equal compares two attribute values of the same type, without panicking
-// on ones that aren't comparable: 1 and 1.0 differ, as an int and a float64.
-func equal(a, b any) (eq bool) {
+// equal compares two attribute values of the same type. It is unknown
+// whether nil, values of different types, or values that aren't comparable
+// are equal.
+func equal(a, b any) (t truth) {
 	defer func() {
 		if recover() != nil { // a comparable type holding an incomparable value
-			eq = false
+			t = unknown
 		}
 	}()
 	if a == nil || b == nil {
-		return a == nil && b == nil
+		return unknown
 	}
 	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
 	if ta != tb || !ta.Comparable() {
-		return false
+		return unknown
 	}
-	return a == b
+	if a == b {
+		return yes
+	}
+	return no
 }

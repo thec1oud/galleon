@@ -256,6 +256,17 @@ func TestAPreparationCantFailOrLeaveOutANeededStage(t *testing.T) {
 		r.Operation(secret, greet)
 		r.PrepareStage(op.StagePreAuthorize, func(*op.Descriptor) (op.Interceptor, error) { return nil, nil })
 	}))
+	// A failed preparation is reported once, not also as a stage left out.
+	_, err := galleon.New(base(opsModule(func(r *galleon.Registry) {
+		r.Operation(secret, greet)
+		r.PrepareStage(op.StagePreAuthorize, func(*op.Descriptor) (op.Interceptor, error) { return nil, errors.New("no such policy") })
+	}))...)
+	if err == nil || strings.Contains(err.Error(), "out of its pipeline") {
+		t.Errorf("a failed preparation: %v", err)
+	}
+	bootFails(t, "names context inputs", opsModule(func(r *galleon.Registry) {
+		r.Operation(op.Unary[GreetIn, GreetOut]("greet.inputs").Inputs("billing").Public(), greet)
+	}))
 	bootFails(t, "PrepareStage(pre_authorize): the preparation is nil", opsModule(func(r *galleon.Registry) {
 		r.PrepareStage(op.StagePreAuthorize, nil)
 	}))

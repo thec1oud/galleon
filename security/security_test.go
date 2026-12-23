@@ -217,6 +217,7 @@ func TestBootCatchesDeclarationMistakes(t *testing.T) {
 	bootFails(t, `role "x" grants "notes*"`, security.Module(auth, security.Decide(&security.RoleTable{Grants: map[string][]string{"x": {"notes*"}}})), listNotes)
 	bootFails(t, "the decider is already set", security.Module(auth, security.Decide(roles), security.Decide(roles)), listNotes)
 	bootFails(t, `context provider name "request" is a built-in provider's`, security.Module(auth, security.Decide(roles), security.Input(namedProvider("request"))), listNotes)
+	bootFails(t, "a ClaimResolver needs a Domain and a Claim", security.Module(auth, security.Decide(roles), security.ResolveContext(security.ClaimResolver{Domain: "org"})), listNotes)
 	bootFails(t, "the decider's constructor returns string, which isn't a security.Decider",
 		security.Module(auth, security.DecideWith(func() string { return "" })), listNotes)
 }
@@ -490,6 +491,12 @@ func TestPartsFromDependencyInjection(t *testing.T) {
 	if _, err := newApp(t, galleon.Modules(store, wrong, notesModule(listNotes))); err == nil || !strings.Contains(err.Error(), `the authenticator for scheme "other"`) {
 		t.Fatalf("a scheme mismatch: %v", err)
 	}
+	invalid := security.Module(security.Authenticate(headerAuth{"test"}), security.DecideWith(func() security.Decider {
+		return &security.RoleTable{Grants: map[string][]string{"x": {"notes*"}}}
+	}))
+	if _, err := newApp(t, galleon.Modules(invalid, notesModule(listNotes))); err == nil || !strings.Contains(err.Error(), `role "x" grants "notes*"`) {
+		t.Fatalf("an invalid part: %v", err)
+	}
 }
 
 type storeAuth struct{ s *keyStore }
@@ -511,5 +518,183 @@ func TestThePipelineSkipsStagesAnOperationDoesntNeed(t *testing.T) {
 	steps = strings.Join(ops.Lookup("notes.read").Steps, ",")
 	if !strings.Contains(steps, "pre_authorize") || !strings.Contains(steps, ",authorize") {
 		t.Fatalf("read: %s", steps)
+	}
+}
+
+func user(subject string, roles ...string) security.Principal {
+	return security.Identity{Subject: subject, Kind: security.KindUser, Claims: security.NewValues(map[string]any{"roles": roles})}.Principal()
+}
+
+// A principal set inside a call replaces the call's own for the calls made
+// with it, and only those; one set outside a call doesn't reach the calls
+// made from it.
+func TestWithPrincipalInsideACall(t *testing.T) {
+	var opsRef *galleon.Operations
+	outer := op.Unary[NoteIn, NoteOut]("notes.outer").Public()
+	inner := op.Unary[NoteIn, NoteOut]("notes.inner").Public()
+	var handler func(ctx context.Context)
+	app, err := newApp(t, galleon.Modules(
+		security.Module(security.Authenticate(headerAuth{"test"}), security.Decide(roles)),
+		galleon.ModuleFunc("n", func(r *galleon.Registry) error {
+			r.Operation(listNotes, noteHandler)
+			r.Operation(inner, func(ctx context.Context, in *NoteIn) (*NoteOut, error) {
+				out, err := opsRef.Call(ctx, "notes.list", in)
+				if err != nil {
+					return nil, err
+				}
+				return out.(*NoteOut), nil
+			})
+			r.Operation(outer, func(ctx context.Context, in *NoteIn) (*NoteOut, error) {
+				handler(ctx)
+				return &NoteOut{}, nil
+			})
+			return nil
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opsRef = galleon.MustResolve[*galleon.Operations](app)
+
+	svc := user("svc", "lister")
+	ran := false
+	handler = func(ctx context.Context) {
+		ran = true
+		as := security.WithPrincipal(ctx, svc)
+		// Through two levels: the inner call's own calls run as svc too.
+		if out, err := opsRef.Call(as, "notes.inner", &NoteIn{}); err != nil || out.(*NoteOut).Subject != "svc" {
+			t.Errorf("as svc: %+v, %v", out, err)
+		}
+		if _, err := opsRef.Call(security.WithPrincipal(ctx, user("weak")), "notes.list", &NoteIn{}); errs.From(err).Code != security.CodeDenied {
+			t.Errorf("as a weaker principal: %v", err)
+		}
+		if _, err := opsRef.Call(security.WithPrincipal(ctx, nil), "notes.list", &NoteIn{}); errs.From(err).Code != security.CodeUnauthenticated {
+			t.Errorf("as nobody: %v", err)
+		}
+		if got := security.Caller(as).Subject(); got != "ann" {
+			t.Errorf("the call's own caller became %q", got)
+		}
+		if err := security.Require(as, "notes:list", nil); err != nil {
+			t.Errorf("the call's own rights changed: %v", err)
+		}
+	}
+	h := http.Header{"X-User-Test": {"ann"}, "X-Roles": {"lister"}}
+	if _, err := opsRef.Lookup("notes.outer").Invoke(context.Background(), &op.Call{Input: &NoteIn{}, Request: &op.Request{Transport: "http", Header: h}}); err != nil || !ran {
+		t.Fatal(ran, err)
+	}
+
+	// Middleware around a network call can't lend its principal to the calls
+	// the handler makes.
+	handler = func(ctx context.Context) {
+		if _, err := opsRef.Call(ctx, "notes.list", &NoteIn{}); errs.From(err).Code != security.CodeUnauthenticated {
+			t.Errorf("a principal from outside the call: %v", err)
+		}
+	}
+	if _, err := opsRef.Lookup("notes.outer").Invoke(security.WithPrincipal(context.Background(), svc), &op.Call{Input: &NoteIn{}, Request: &op.Request{Transport: "http", Header: http.Header{}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Run with -race: every denial adds a challenge to the one response.
+func TestConcurrentDenials(t *testing.T) {
+	app, err := newApp(t, galleon.Modules(
+		security.Module(security.Authenticate(headerAuth{"a"}, headerAuth{"b"}), security.Decide(roles)),
+		galleon.ModuleFunc("n", func(r *galleon.Registry) error {
+			r.Operation(publicNote, func(ctx context.Context, _ *NoteIn) (*NoteOut, error) {
+				var wg sync.WaitGroup
+				for range 16 {
+					wg.Add(1)
+					go func() { defer wg.Done(); _ = security.Require(ctx, "notes:list", nil) }()
+				}
+				wg.Wait()
+				return &NoteOut{}, nil
+			})
+			return nil
+		})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err, h := call(galleon.MustResolve[*galleon.Operations](app), "notes.public", &NoteIn{}, nil)
+	if err != nil || len(h.Values("WWW-Authenticate")) != 2 {
+		t.Fatalf("%v, %v", h, err)
+	}
+}
+
+type brokenProvider struct{}
+
+func (brokenProvider) Name() string { return "billing" }
+func (brokenProvider) Provide(context.Context, security.Principal, *op.Request) (security.Attributes, error) {
+	return security.Attributes{}, errs.New(errs.NotFound, "billing.no_account", "no such account")
+}
+
+func TestAProvidersErrorIsUnavailable(t *testing.T) {
+	withInputs := op.Unary[NoteIn, NoteOut]("notes.inputs").Inputs("billing").Authorize("notes:list")
+	ops := boot(t, security.Module(security.Authenticate(headerAuth{"test"}), security.Input(brokenProvider{}), security.Decide(roles)), withInputs)
+	_, err, _ := call(ops, "notes.inputs", &NoteIn{}, map[string]string{"X-User-test": "ann", "X-Roles": "lister"})
+	wantCode(t, err, errs.Unavailable, security.CodeUnavailable)
+}
+
+// lifeAuth records its start and stop.
+type lifeAuth struct {
+	headerAuth
+	started, stopped *atomic.Int32
+}
+
+func (a lifeAuth) Start(context.Context) error { a.started.Add(1); return nil }
+func (a lifeAuth) Stop(context.Context) error  { a.stopped.Add(1); return nil }
+
+type unstartable struct{ security.Decider }
+
+func (unstartable) Start(context.Context) error { return errors.New("no engine") }
+
+func TestAFailedStartStopsThePartsStarted(t *testing.T) {
+	var started, stopped atomic.Int32
+	_, err := newApp(t, galleon.Modules(
+		security.Module(security.Authenticate(lifeAuth{headerAuth{"test"}, &started, &stopped}), security.Decide(unstartable{roles})),
+		notesModule(listNotes)))
+	if err == nil || !strings.Contains(err.Error(), "no engine") || started.Load() != 1 || stopped.Load() != 1 {
+		t.Fatalf("started %d, stopped %d, %v", started.Load(), stopped.Load(), err)
+	}
+}
+
+type NoteRef struct {
+	ID string `path:"id"`
+}
+type EmbeddedIn struct {
+	NoteRef `json:"-"`
+}
+type NestedIn struct {
+	NoteRef `json:"ref"`
+}
+
+func TestAResourceIDInAnEmbeddedStruct(t *testing.T) {
+	var got string
+	d := security.DeciderFunc(func(_ context.Context, q security.Query) (security.Decision, error) {
+		if q.Resource != nil {
+			got = q.Resource.ID
+		}
+		return security.Allow(""), nil
+	})
+	sec := security.Module(security.Authenticate(headerAuth{"test"}), security.Decide(d))
+	app, err := newApp(t, galleon.Modules(sec, galleon.ModuleFunc("n", func(r *galleon.Registry) error {
+		r.Operation(op.Unary[EmbeddedIn, NoteOut]("notes.embedded").AuthorizeResource("notes:read", op.Resource("note", "id")),
+			func(context.Context, *EmbeddedIn) (*NoteOut, error) { return &NoteOut{}, nil })
+		return nil
+	})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := galleon.MustResolve[*galleon.Operations](app)
+	if _, err := ops.Call(security.WithPrincipal(context.Background(), user("ann")), "notes.embedded", &EmbeddedIn{NoteRef{"n1"}}); err != nil || got != "n1" {
+		t.Fatalf("%q, %v", got, err)
+	}
+	// Below a json name, a field isn't at the body's top level: "ID" isn't
+	// its wire name there.
+	_, err = newApp(t, galleon.Modules(sec, galleon.ModuleFunc("n", func(r *galleon.Registry) error {
+		r.Operation(op.Unary[NestedIn, NoteOut]("notes.nested").AuthorizeResource("notes:read", op.Resource("note", "ID")),
+			func(context.Context, *NestedIn) (*NoteOut, error) { return &NoteOut{}, nil })
+		return nil
+	})))
+	if err == nil || !strings.Contains(err.Error(), `resource ID field "ID" isn't a field`) {
+		t.Fatalf("a nested field: %v", err)
 	}
 }

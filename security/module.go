@@ -249,7 +249,8 @@ func HandleObligation(name string, fn ObligationFunc) Option {
 }
 
 // validate runs a value part's Validate method, if it has one, so a bad
-// RoleTable or ClaimResolver fails boot.
+// RoleTable or ClaimResolver fails boot. A part a constructor returns is
+// validated when it is built.
 func (s *Setup) validate(p *part) {
 	if v, ok := p.value.(interface{ Validate() error }); ok {
 		if err := v.Validate(); err != nil {
@@ -379,6 +380,12 @@ func (m *module) build(args []reflect.Value, index map[reflect.Type]int) (*engin
 		if isNil(v) {
 			errs = append(errs, fmt.Errorf("security: the %s's constructor (%s) returned nil", p.kind, p.site))
 			return nil
+		}
+		if c, ok := v.(interface{ Validate() error }); ok {
+			if err := c.Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("security: the %s (%s): %w", p.kind, p.site, err))
+				return nil
+			}
 		}
 		return v
 	}

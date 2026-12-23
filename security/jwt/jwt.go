@@ -14,9 +14,9 @@
 // its iss, aud, exp and nbf claims hold, with a bounded allowance for clock
 // skew. The issuer's keys are fetched at start, found through OpenID
 // Connect discovery unless jwks_url names them, and refreshed in the
-// background; a token signed with a key not yet seen triggers at most one
-// refresh a minute, so the issuer can rotate keys without failing a burst of
-// requests.
+// background. A token no known key verifies triggers a refresh too, at most
+// one a minute, which the requests that need it share, so the issuer can
+// rotate keys without failing a burst of requests.
 package jwt
 
 import (
@@ -99,7 +99,7 @@ func (c *Config) Validate() error {
 	case c.JWKS != "" && c.JWKSURL != "":
 		problems = append(problems, errors.New("jwks and jwks_url can't both be set"))
 	case c.JWKS != "":
-		if _, err := parseKeySet([]byte(c.JWKS)); err != nil {
+		if _, err := parseConfiguredKeySet([]byte(c.JWKS)); err != nil {
 			problems = append(problems, fmt.Errorf("jwks: %w", err))
 		}
 	case c.JWKSURL != "":
@@ -147,11 +147,15 @@ func WithClock(c clock.Clock) Option { return func(a *Authenticator) { a.clock =
 // WithLogger sets the logger key refreshes report to. Bearer uses the app's.
 func WithLogger(l *slog.Logger) Option { return func(a *Authenticator) { a.log = l } }
 
-// WithHTTPClient sets the client that fetches the issuer's keys.
+// WithHTTPClient sets the client that fetches the issuer's keys. Its
+// redirects are restricted: every hop must be https if the first URL was.
 func WithHTTPClient(c *http.Client) Option { return func(a *Authenticator) { a.http = c } }
 
-// WithScheme sets the scheme name, "bearer" by default, for an app with
-// more than one issuer.
+// WithScheme sets the scheme name, "bearer" by default. An app with a second
+// issuer adds an Authenticator made with New under another scheme, and each
+// operation names the one it accepts with Schemes: both read the
+// Authorization header, so on an operation that accepts both, the first
+// rejects the second's tokens.
 func WithScheme(s string) Option { return func(a *Authenticator) { a.scheme = s } }
 
 // Bearer returns a security module option that authenticates bearer tokens
@@ -194,20 +198,33 @@ type Authenticator struct {
 	log    *slog.Logger
 	http   *http.Client
 
-	mu           sync.RWMutex
-	keys         []key
-	loaded       bool
-	fetchMu      sync.Mutex // one fetch at a time
-	lastOnDemand time.Time  // of a fetch for an unknown key, by the monotonic clock
-	jwksURL      string     // found by discovery, if not configured
+	mu     sync.RWMutex
+	keys   []key
+	loaded bool
+	gen    uint64 // counts the key sets loaded
 
-	stop chan struct{}
-	done chan struct{}
+	fetchMu sync.Mutex // one fetch at a time; guards jwksURL
+	jwksURL string     // last found by discovery
+
+	demandMu   sync.Mutex
+	demand     *demand   // the fetch on demand in progress, if any
+	nextDemand time.Time // when the next may start, by the monotonic clock
+
+	lifeMu sync.Mutex
+	life   context.Context // done once stopped; nil before Start
+	cancel context.CancelFunc
+	done   chan struct{} // closed when the refresh loop ends
 }
 
-// refreshCooldown bounds how often a token signed with an unknown key can
-// trigger a fetch.
-const refreshCooldown = time.Minute
+// demand is a fetch that tokens no known key verifies are waiting for.
+type demand struct{ done chan struct{} }
+
+// demandCooldown bounds how often such tokens can trigger a fetch, and
+// demandRetry how soon they can after one failed.
+const (
+	demandCooldown = time.Minute
+	demandRetry    = 5 * time.Second
+)
 
 // maxTokenSize bounds a token's length, and maxDocSize a fetched document's.
 const (
@@ -243,14 +260,41 @@ func New(cfg Config, opts ...Option) (*Authenticator, error) {
 	for _, o := range opts {
 		o(a)
 	}
+	if a.http == nil {
+		return nil, errors.New("jwt: WithHTTPClient: the client is nil")
+	}
+	a.http = restrictRedirects(a.http)
 	if cfg.JWKS != "" {
-		keys, err := parseKeySet([]byte(cfg.JWKS))
+		keys, err := parseConfiguredKeySet([]byte(cfg.JWKS))
 		if err != nil {
 			return nil, fmt.Errorf("jwt: jwks: %w", err)
 		}
 		a.keys, a.loaded = keys, true
 	}
 	return a, nil
+}
+
+// restrictRedirects returns a copy of c that follows a redirect only where
+// the keys could have been fetched from in the first place, and never from
+// https to http: keys that crossed the network in the clear prove nothing.
+func restrictRedirects(c *http.Client) *http.Client {
+	r := *c
+	r.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkURL(req.URL.String()); err != nil {
+			return fmt.Errorf("refusing a redirect: %w", err)
+		}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return fmt.Errorf("refusing a redirect from https to %q", req.URL)
+		}
+		if c.CheckRedirect != nil {
+			return c.CheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &r
 }
 
 func (a *Authenticator) Scheme() string    { return a.scheme }
@@ -269,99 +313,140 @@ func (a *Authenticator) Ready() error {
 // Start fetches the issuer's keys, unless they were given, and refreshes
 // them in the background. A failed first fetch is logged and retried, and
 // the node stays unready, rather than failing start.
-func (a *Authenticator) Start(ctx context.Context) error {
-	if a.cfg.JWKS != "" || a.stop != nil {
+func (a *Authenticator) Start(context.Context) error {
+	a.lifeMu.Lock()
+	defer a.lifeMu.Unlock()
+	if a.cfg.JWKS != "" || a.cancel != nil {
 		return nil
 	}
-	a.stop, a.done = make(chan struct{}), make(chan struct{})
-	go a.refreshLoop()
+	a.life, a.cancel = context.WithCancel(context.Background())
+	a.done = make(chan struct{})
+	go a.refreshLoop(a.life, a.done)
 	return nil
 }
 
-// Stop ends the background refresh.
+// Stop ends the background refresh. A stopped Authenticator can be started
+// again.
 func (a *Authenticator) Stop(ctx context.Context) error {
-	if a.stop == nil {
+	a.lifeMu.Lock()
+	cancel, done := a.cancel, a.done
+	a.cancel = nil
+	a.lifeMu.Unlock()
+	if cancel == nil {
 		return nil
 	}
-	close(a.stop)
+	cancel()
 	select {
-	case <-a.done:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (a *Authenticator) refreshLoop() {
-	defer close(a.done)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		select {
-		case <-a.stop:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
+// refreshLoop fetches the keys every RefreshInterval, and sooner after a
+// failure, until ctx is done.
+func (a *Authenticator) refreshLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
 	retry := time.Second
 	for {
 		wait := a.cfg.RefreshInterval
-		if err := a.refresh(ctx, false); err != nil {
+		if err := a.refresh(ctx); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			a.log.Warn("jwt: fetching the issuer's keys failed; retrying", "issuer", a.cfg.Issuer, "error", err)
-			if a.Ready() != nil {
-				wait, retry = retry, min(retry*2, time.Minute)
-			}
+			wait, retry = retry, min(retry*2, time.Minute)
+			a.log.Warn("jwt: fetching the issuer's keys failed; retrying", "issuer", a.cfg.Issuer, "retry_in", wait, "error", err)
 		} else {
 			retry = time.Second
 		}
 		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
-		case <-a.stop:
+		case <-ctx.Done():
 			t.Stop()
 			return
 		}
 	}
 }
 
-// refresh fetches the key set. A fetch on demand, for a token signed with
-// an unknown key, is skipped if another was made less than the cooldown
-// ago; scheduled ones always run. The old keys stay until a fetch succeeds.
-func (a *Authenticator) refresh(ctx context.Context, onDemand bool) error {
-	a.fetchMu.Lock()
-	defer a.fetchMu.Unlock()
-	if onDemand {
-		if !a.lastOnDemand.IsZero() && time.Since(a.lastOnDemand) < refreshCooldown {
+// refreshOnDemand fetches the key set for a token no known key verifies,
+// unless one was fetched for another such token within the cooldown, and
+// waits for it. Requests share one fetch, and it doesn't end with the
+// request that started it: a client that disconnects must not spend the
+// cooldown without getting the keys.
+func (a *Authenticator) refreshOnDemand(ctx context.Context) error {
+	a.demandMu.Lock()
+	d := a.demand
+	if d == nil {
+		if time.Now().Before(a.nextDemand) {
+			a.demandMu.Unlock()
 			return nil
 		}
-		a.lastOnDemand = time.Now()
+		a.lifeMu.Lock()
+		life := a.life
+		a.lifeMu.Unlock()
+		if life == nil {
+			life = context.Background()
+		}
+		d = &demand{done: make(chan struct{})}
+		a.demand = d
+		go func() {
+			cooldown := demandCooldown
+			if err := a.refresh(life); err != nil {
+				cooldown = demandRetry
+				a.log.Warn("jwt: fetching the issuer's keys for an unknown key failed", "issuer", a.cfg.Issuer, "error", err)
+			}
+			a.demandMu.Lock()
+			a.demand, a.nextDemand = nil, time.Now().Add(cooldown)
+			a.demandMu.Unlock()
+			close(d.done)
+		}()
 	}
+	a.demandMu.Unlock()
+	select {
+	case <-d.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// refresh fetches the key set. The old keys stay until a fetch succeeds.
+func (a *Authenticator) refresh(ctx context.Context) error {
+	a.fetchMu.Lock()
+	defer a.fetchMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	u := a.cfg.JWKSURL
 	if u == "" {
-		u = a.jwksURL
-	}
-	if u == "" {
-		var err error
-		if u, err = a.discover(ctx); err != nil {
+		// Discover every time, since an issuer can move its key set, but
+		// don't let a failing discovery keep the keys from being refreshed.
+		found, err := a.discover(ctx)
+		switch {
+		case err == nil:
+			a.jwksURL = found
+		case a.jwksURL == "":
 			return err
+		default:
+			a.log.Warn("jwt: discovering the issuer's key set failed; using the one found before", "issuer", a.cfg.Issuer, "error", err)
 		}
-		a.jwksURL = u
+		u = a.jwksURL
 	}
 	body, err := a.get(ctx, u)
 	if err != nil {
 		return err
 	}
-	keys, err := parseKeySet(body)
+	keys, unusable, err := parseKeySet(body)
 	if err != nil {
 		return fmt.Errorf("%s: %w", u, err)
 	}
+	if len(unusable) > 0 {
+		a.log.Warn("jwt: ignoring keys in the issuer's key set that can't be used", "issuer", a.cfg.Issuer, "error", errors.Join(unusable...))
+	}
 	a.mu.Lock()
 	a.keys, a.loaded = keys, true
+	a.gen++
 	a.mu.Unlock()
 	return nil
 }
@@ -369,6 +454,8 @@ func (a *Authenticator) refresh(ctx context.Context, onDemand bool) error {
 // discover reads the issuer's OpenID Connect discovery document for its
 // JWK set's URL.
 func (a *Authenticator) discover(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second) // leave time to fetch the keys
+	defer cancel()
 	u := strings.TrimSuffix(a.cfg.Issuer, "/") + "/.well-known/openid-configuration"
 	body, err := a.get(ctx, u)
 	if err != nil {
@@ -475,35 +562,39 @@ func (a *Authenticator) Verify(ctx context.Context, token string) (security.Prin
 }
 
 // checkSignature verifies sig with the issuer's keys that could have made
-// it, fetching the keys again, within the cooldown, when none could.
+// it. When none does, it fetches the keys again, within the cooldown, and
+// tries any new ones: the token may be signed with a key the issuer has just
+// rotated in, whether or not the issuer gave it a kid of its own.
 func (a *Authenticator) checkSignature(ctx context.Context, alg, kid string, input, sig []byte) error {
+	var tried uint64 // the generation of the keys already tried
 	for attempt := 0; ; attempt++ {
 		a.mu.RLock()
-		loaded := a.loaded
-		var candidates []key
-		for _, k := range a.keys {
-			if (kid == "" || k.kid == kid) && (k.alg == "" || k.alg == alg) && compatible(alg, k.pub) {
-				candidates = append(candidates, k)
-			}
-		}
+		keys, loaded, gen := a.keys, a.loaded, a.gen
 		a.mu.RUnlock()
-		for _, k := range candidates {
-			if verifySignature(alg, k.pub, input, sig) == nil {
-				return nil
+		candidate := func(k key) bool {
+			return (kid == "" || k.kid == kid) && (k.alg == "" || k.alg == alg) && compatible(alg, k.pub)
+		}
+		if attempt == 0 || gen != tried {
+			for _, k := range keys {
+				if candidate(k) && verifySignature(alg, k.pub, input, sig) == nil {
+					return nil
+				}
 			}
 		}
-		if len(candidates) > 0 {
+		tried = gen
+		if attempt == 0 && a.cfg.JWKS == "" {
+			if err := a.refreshOnDemand(ctx); err != nil {
+				return errs.From(err)
+			}
+			continue
+		}
+		switch {
+		case !loaded:
+			return errs.New(errs.Unavailable, security.CodeUnavailable, "the token issuer's keys aren't available")
+		case slices.ContainsFunc(keys, candidate):
 			return security.InvalidCredentials("the bearer token's signature doesn't verify", errSignature)
 		}
-		if attempt > 0 || a.cfg.JWKS != "" {
-			if !loaded {
-				return errs.New(errs.Unavailable, security.CodeUnavailable, "the token issuer's keys aren't available")
-			}
-			return security.InvalidCredentials("the bearer token is signed with an unknown key", fmt.Errorf("no key with kid %q for %s", kid, alg))
-		}
-		if err := a.refresh(ctx, true); err != nil {
-			a.log.WarnContext(ctx, "jwt: fetching the issuer's keys for an unknown key failed", "issuer", a.cfg.Issuer, "kid", kid, "error", err)
-		}
+		return security.InvalidCredentials("the bearer token is signed with an unknown key", fmt.Errorf("no key with kid %q for %s", kid, alg))
 	}
 }
 

@@ -92,6 +92,16 @@ func TestFilterMatch(t *testing.T) {
 		{security.Not(security.Eq("owner", "bob")), true},
 		{security.Not(security.Filter{Op: 99}), false}, // a malformed filter, negated, still matches nothing
 		{security.Filter{Op: security.FilterNot}, false},
+		{security.Not(security.Never()), true},
+		// What can't be compared is unknown, and so is its negation.
+		{security.Not(security.Eq("missing", "x")), false},
+		{security.Not(security.Eq("n", int64(7))), false},
+		{security.Not(security.Eq("owner", nil)), false},
+		{security.Not(security.In("owner", "bob", 7)), false},
+		{security.Not(security.In("owner", "bob", "eve")), true},
+		{security.Not(security.And(security.Eq("owner", "ann"), security.Eq("missing", "x"))), false},
+		{security.Not(security.And(security.Eq("owner", "bob"), security.Eq("missing", "x"))), true},
+		{security.Or(security.Eq("missing", "x"), security.Eq("owner", "ann")), true},
 		{security.Eq("owner", []string{"ann"}), false}, // not comparable
 	}
 	for _, c := range cases {

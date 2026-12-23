@@ -21,8 +21,8 @@ func planResourceID(t reflect.Type, field string) (resourceID, error) {
 	}
 	var found [][]int
 	var names []string
-	collectFields(t, nil, map[reflect.Type]bool{}, func(sf reflect.StructField, index []int) {
-		for _, name := range wireNames(sf) {
+	collectFields(t, nil, false, func(sf reflect.StructField, index []int, paramsOnly bool) {
+		for _, name := range wireNames(sf, paramsOnly) {
 			if name == field {
 				found = append(found, index)
 				names = append(names, sf.Name)
@@ -54,32 +54,32 @@ func planResourceID(t reflect.Type, field string) (resourceID, error) {
 }
 
 // collectFields calls fn with every exported field of t, and of the structs
-// t embeds by value, whose fields Go promotes, with its index from t.
-func collectFields(t reflect.Type, index []int, seen map[reflect.Type]bool, fn func(reflect.StructField, []int)) {
-	if seen[t] {
-		return
-	}
-	seen[t] = true
+// t embeds by value, with its index from t, as package bind plans them. A
+// json tag on an embedded struct takes its fields out of the body's top
+// level, though not out of the parameters: fn then gets paramsOnly.
+func collectFields(t reflect.Type, index []int, paramsOnly bool, fn func(sf reflect.StructField, index []int, paramsOnly bool)) {
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 		idx := append(slices.Clone(index), i)
-		if sf.Anonymous && sf.Type.Kind() == reflect.Struct && sf.Tag.Get("json") == "" {
-			collectFields(sf.Type, idx, seen, fn)
+		if sf.Anonymous && sf.Type.Kind() == reflect.Struct {
+			name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+			collectFields(sf.Type, idx, paramsOnly || name != "", fn)
 			continue
 		}
 		if sf.IsExported() {
-			fn(sf, idx)
+			fn(sf, idx, paramsOnly)
 		}
 	}
 }
 
 // wireNames returns the names a field goes by on the wire: its json name,
-// unless it has none, and any path, query or header parameter name.
-func wireNames(sf reflect.StructField) []string {
+// unless it has none or paramsOnly is set, and any path, query or header
+// parameter name.
+func wireNames(sf reflect.StructField, paramsOnly bool) []string {
 	var names []string
-	switch tag, _, _ := strings.Cut(sf.Tag.Get("json"), ","); tag {
-	case "-":
-	case "":
+	switch tag, _, _ := strings.Cut(sf.Tag.Get("json"), ","); {
+	case tag == "-" || paramsOnly:
+	case tag == "":
 		names = append(names, sf.Name)
 	default:
 		names = append(names, tag)
