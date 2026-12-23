@@ -40,6 +40,11 @@ the old one. [ADR 0001](0001-record-architecture-decisions.md) explains why.
 | 0025 | [Keep coord-pg's leases as rows judged on the database's clock, fenced by one durable epoch](0025-leases-fenced-by-one-durable-epoch.md) | Accepted |
 | 0026 | [Keep coord-pg's pub/sub at-most-once over LISTEN/NOTIFY, with a channel per topic](0026-pg-pubsub-is-at-most-once.md) | Accepted |
 | 0027 | [Let a coordination backend own its config and lifecycle through the app](0027-a-backend-owns-its-lifecycle-through-the-app.md) | Accepted |
+| 0028 | [Choose each operation's authenticators by scheme, and stop at invalid credentials](0028-choose-authenticators-by-scheme.md) | Accepted |
+| 0029 | [Cache authorization decisions per call only, and leave longer caching to the engine](0029-cache-decisions-per-call.md) | Accepted |
+| 0030 | [Prepare each module's pipeline stage once per operation, at boot](0030-prepare-stages-per-operation.md) | Accepted |
+| 0031 | [Run calls made in process as their caller, and never trust a caller from a network call's context](0031-in-process-calls-keep-their-caller.md) | Accepted |
+| 0032 | [Verify bearer tokens only with an issuer's published asymmetric keys](0032-asymmetric-bearer-tokens.md) | Accepted |
 
 Records 0002 to 0022 were written on 2026-10-22 from the design discussion
 that preceded them. Their dates are when each decision was first committed
