@@ -110,7 +110,7 @@ Module `github.com/thec1oud/galleon/coord-pg`.
 
 | Code | Kind | HTTP | Package | Meaning |
 |---|---|---|---|---|
-| `coord_pg.invalid_argument` | `InvalidArgument` |  | `coord-pg` | A TTL or window that isn't positive, or a topic that isn't valid UTF-8 without NUL bytes. Message: “a key's ttl must not be negative”; “a counter's window must be at least 1µs”; “a lease's ttl must be at least 1ms”; “a topic must be valid UTF-8 without NUL bytes”. |
+| `coord_pg.invalid_argument` | `InvalidArgument` |  | `coord-pg` | A lease's TTL under 1ms, a key's TTL below zero, a counter's window under 1µs, a key-value key over 2048 bytes, or a topic or key-value key that isn't valid UTF-8 without NUL bytes. Message: “a key must be valid UTF-8 without NUL bytes”; “a key is … bytes, over the … allowed”; “a key's ttl must not be negative”; “a counter's window must be at least 1µs”; “a lease's ttl must be at least 1ms”; “a topic must be valid UTF-8 without NUL bytes”. |
 | `coord_pg.message_too_large` | `InvalidArgument` |  | `coord-pg` | A published message's topic and base64-encoded data don't fit a NOTIFY payload. Message: “a message on topic … is … bytes encoded, over the … a NOTIFY payload takes”. |
 | `coord_pg.no_database` | `FailedPrecondition` |  | `coord-pg` | The backend was started with neither a pool (UsePool) nor a DSN. Message: “the coordination backend has no database: give it a pool or a DSN”; “the coordination backend's DSN can't be used”. |
 | `coord_pg.not_started` | `FailedPrecondition` |  | `coord-pg` | The backend was used before Start. Message: “the coordination backend hasn't started”. |

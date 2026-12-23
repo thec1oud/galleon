@@ -43,7 +43,7 @@ Redis, NATS and etcd backends are not built yet. Every backend must pass the con
 | Locks | A row per key: holder, fencing token, expiry on the database's clock | One holder at a time, as judged by token. A frozen or partitioned holder keeps the key only until its TTL runs out. |
 | Leader election | A lease per election name, renewed every third of `leader_ttl` | A dead leader is replaced within `leader_ttl`. |
 | Pub/sub | `LISTEN/NOTIFY`, one channel per topic | At-most-once. A message is lost by a node whose connection is down, and must fit NOTIFY's 8000 bytes (about 5.9KB of data). |
-| KV | A table, and a history of every change | Compare-and-swap on revisions, which follow commit order. A watcher misses no change while its connection is down, unless it falls behind `history`; then it is closed. |
+| KV | A table, and a history of every change | Compare-and-swap on revisions, which follow commit order. A watcher misses no change while its connection is down, unless it falls behind `history`; then it is closed. A key is at most 2048 bytes. |
 | Counters | A row per key and window, on the database's clock | Every node agrees on when a window starts. |
 | Membership | A heartbeat row per node | A node that stops is dropped within `failure_detection`, which `Capabilities()` reports. |
 

@@ -57,10 +57,8 @@ ON CONFLICT (node) DO UPDATE SET roles = excluded.roles, expires_at = excluded.e
 
 // leave removes this node from membership.
 func (b *Backend) leave(ctx context.Context) error {
-	if _, err := b.pool.Exec(ctx, b.q.sql(`DELETE FROM {members} WHERE node = $1`), string(b.node)); err != nil {
-		return b.fail(ctx, err)
-	}
-	return nil
+	_, err := b.pool.Exec(ctx, b.q.sql(`DELETE FROM {members} WHERE node = $1`), string(b.node))
+	return err
 }
 
 func (b *Backend) heartbeats(ctx context.Context) {
@@ -132,10 +130,14 @@ func (b *Backend) sweeper(ctx context.Context) {
 
 // prune deletes key-value history older than Config.History, counter
 // windows that ended over a minute ago, and members that stopped over a
-// minute ago.
+// minute ago. History goes in the order of its revisions, up to the first
+// that is young enough, whatever the database's clock did between them: a
+// watcher takes the oldest one left to mean that every later one is there.
 func (b *Backend) prune(ctx context.Context) error {
 	batch := &pgx.Batch{}
-	batch.Queue(b.q.sql(`DELETE FROM {history} WHERE at < now() - $1::bigint * interval '1 microsecond'`), micros(b.cfg.History))
+	batch.Queue(b.q.sql(`
+WITH kept AS (SELECT min(revision) AS r FROM {history} WHERE at >= now() - $1::bigint * interval '1 microsecond')
+DELETE FROM {history} USING kept WHERE kept.r IS NULL OR revision < kept.r`), micros(b.cfg.History))
 	batch.Queue(b.q.sql(`DELETE FROM {counters} WHERE window_start + window_us < (extract(epoch FROM now()) * 1000000)::bigint - 60000000`))
 	batch.Queue(b.q.sql(`DELETE FROM {members} WHERE expires_at < now() - interval '1 minute'`))
 	return b.pool.SendBatch(ctx, batch).Close()

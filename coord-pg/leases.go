@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/thec1oud/galleon/coord"
 	"github.com/thec1oud/galleon/errs"
@@ -31,9 +32,11 @@ SELECT (SELECT token FROM got), (SELECT count(*) FROM told),
 	(SELECT (extract(epoch FROM expires_at - now()) * 1000000)::bigint FROM {leases}
 		WHERE key = $1 AND NOT EXISTS (SELECT 1 FROM got))`
 
-// renew extends a lease its holder still has.
+// renew extends a lease its holder still has. It never shortens it, so
+// that of two renewals at once, the one that began first can't undo the
+// other's, which the holder's deadline counts on.
 const renew = `
-UPDATE {leases} SET expires_at = now() + $3::bigint * interval '1 microsecond'
+UPDATE {leases} SET expires_at = greatest(expires_at, now() + $3::bigint * interval '1 microsecond')
 WHERE key = $1 AND holder = $2 AND expires_at > now()`
 
 // release frees a lease its holder still has, and tells waiters and
@@ -88,7 +91,8 @@ func checkTTL(ttl time.Duration) error {
 const maxWait = 5 * time.Second
 
 // acquire waits for key, woken when its row changes or its holder's lease
-// runs out.
+// runs out. A grant that took the whole TTL to come back is given up, and
+// asked for again, so acquire never returns an expired lease.
 func (b *Backend) acquire(ctx context.Context, key string, ttl time.Duration) (*lease, error) {
 	h := keyHash(key)
 	for {
@@ -101,7 +105,11 @@ func (b *Backend) acquire(ctx context.Context, key string, ttl time.Duration) (*
 			return nil, err
 		}
 		if l != nil {
-			return l, nil
+			if l.live() {
+				return l, nil
+			}
+			_ = l.Release(ctx)
+			continue
 		}
 		wait := maxWait
 		if left >= 0 && left < wait {
@@ -114,24 +122,27 @@ func (b *Backend) acquire(ctx context.Context, key string, ttl time.Duration) (*
 		case <-ctx.Done():
 			t.Stop()
 			return nil, ctx.Err()
-		}
-		t.Stop()
-		if b.closed() {
+		case <-b.running.Done():
+			t.Stop()
 			return nil, coord.ErrClosed
 		}
+		t.Stop()
 	}
 }
 
 // tryAcquire grants the lease if key is free. Otherwise it returns how long
 // the holder's lease has left, or -1 if it can't tell.
 func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration) (*lease, time.Duration, error) {
-	holder := randomHex(16)
+	l := &lease{b: b, key: key, stored: storedKey(key), holder: randomHex(16), ttl: ttl, lost: make(chan struct{})}
 	start := time.Now()
 	var token, left *int64
 	var told int64
-	err := b.pool.QueryRow(ctx, b.q.sql(grant), key, holder, string(b.node), micros(ttl), b.events, "l"+keyHash(key)).
+	err := b.pool.QueryRow(ctx, b.q.sql(grant), l.stored, l.holder, string(b.node), micros(ttl), b.events, "l"+keyHash(key)).
 		Scan(&token, &told, &left)
 	if err != nil {
+		if !pgconn.SafeToRetry(err) {
+			b.giveBack(l)
+		}
 		return nil, 0, b.fail(ctx, err)
 	}
 	if token == nil {
@@ -140,19 +151,38 @@ func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration)
 		}
 		return nil, max(time.Duration(*left)*time.Microsecond, 0), nil
 	}
-	l := &lease{b: b, key: key, holder: holder, token: uint64(*token), ttl: ttl, lost: make(chan struct{})}
+	l.token = uint64(*token)
 	b.mu.Lock()
 	if b.state != stateStarted {
 		b.mu.Unlock()
 		// Stopped while granting: give it straight back.
-		_ = l.free(context.WithoutCancel(ctx))
-		close(l.lost)
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		_ = l.free(fctx)
 		return nil, 0, coord.ErrClosed
 	}
 	b.leases[l] = struct{}{}
+	l.extend(start) // under mu, so Stop finds it with its deadline set
 	b.mu.Unlock()
-	l.extend(start)
 	return l, 0, nil
+}
+
+// giveBack frees, in the background, a lease whose grant failed on the way
+// back, as when its caller's context ended: the database may have granted
+// it. If that fails too, the row's expiry frees the key.
+func (b *Backend) giveBack(l *lease) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state != stateStarted {
+		return
+	}
+	b.loops.Add(1)
+	go func() {
+		defer b.loops.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		_ = l.free(ctx)
+	}()
 }
 
 // lease is a held lease row. Its deadline is measured on this node's
@@ -161,6 +191,7 @@ func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration)
 type lease struct {
 	b      *Backend
 	key    string
+	stored string // the key as the row has it
 	holder string
 	token  uint64
 	ttl    time.Duration
@@ -170,6 +201,7 @@ type lease struct {
 	deadline time.Time
 	timer    *time.Timer
 	ended    bool
+	once     sync.Once // closes lost
 }
 
 func (l *lease) Key() string           { return l.key }
@@ -178,14 +210,28 @@ func (l *lease) Epoch() string         { return l.b.epoch }
 func (l *lease) Lost() <-chan struct{} { return l.lost }
 
 // guard is how long before its deadline a lease that wasn't renewed is
-// released, so the release is done before the deadline.
+// released. The release has the first half of it, and Lost closes by then
+// whether or not the release returned.
 func (l *lease) guard() time.Duration { return min(l.ttl/10, 100*time.Millisecond) }
+
+// live reports whether the lease can still be used.
+func (l *lease) live() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.ended && time.Until(l.deadline) > l.guard()
+}
 
 // extend moves the deadline to start plus the TTL.
 func (l *lease) extend(start time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.deadline = start.Add(l.ttl)
+	l.extendLocked(start)
+}
+
+func (l *lease) extendLocked(start time.Time) {
+	if d := start.Add(l.ttl); d.After(l.deadline) {
+		l.deadline = d
+	}
 	at := time.Until(l.deadline) - l.guard()
 	if l.timer == nil {
 		l.timer = time.AfterFunc(at, l.expire)
@@ -207,29 +253,39 @@ func (l *lease) expire() {
 		l.mu.Unlock()
 		return
 	}
-	l.ended = true
-	deadline := l.deadline
+	by := l.endLocked()
 	l.mu.Unlock()
-	// Free the key before Lost closes, but never close Lost after the
-	// deadline: a release that can't finish by then is left to the row's
-	// expiry, which is later.
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	_ = l.free(ctx)
-	cancel()
-	l.end()
+	ctx, cancel := context.WithDeadline(context.Background(), by)
+	defer cancel()
+	_ = l.finish(ctx, by)
 }
 
-// end closes Lost and forgets the lease. The caller has set ended.
-func (l *lease) end() {
-	l.mu.Lock()
-	if l.timer != nil {
-		l.timer.Stop()
-	}
-	l.mu.Unlock()
-	close(l.lost)
-	l.b.mu.Lock()
-	delete(l.b.leases, l)
-	l.b.mu.Unlock()
+// endLocked marks the lease ended, so that nothing else ends or renews it,
+// and returns when Lost must have closed. The caller calls finish or lose.
+func (l *lease) endLocked() time.Time {
+	l.ended = true
+	l.timer.Stop()
+	return l.deadline.Add(-l.guard() / 2)
+}
+
+// finish frees the key and then closes Lost, so the key is free when Lost
+// closes. A release that hasn't returned by then can't keep Lost open past
+// the deadline: the row's expiry, which is later, frees the key.
+func (l *lease) finish(ctx context.Context, by time.Time) error {
+	t := time.AfterFunc(time.Until(by), l.lose)
+	defer t.Stop()
+	defer l.lose()
+	return l.free(ctx)
+}
+
+// lose closes Lost and forgets the lease.
+func (l *lease) lose() {
+	l.once.Do(func() {
+		close(l.lost)
+		l.b.mu.Lock()
+		delete(l.b.leases, l)
+		l.b.mu.Unlock()
+	})
 }
 
 func (l *lease) Renew(ctx context.Context) error {
@@ -243,49 +299,40 @@ func (l *lease) Renew(ctx context.Context) error {
 		return err
 	}
 	start := time.Now()
-	tag, err := l.b.pool.Exec(ctx, l.b.q.sql(renew), l.key, l.holder, micros(l.ttl))
+	tag, err := l.b.pool.Exec(ctx, l.b.q.sql(renew), l.stored, l.holder, micros(l.ttl))
 	if err != nil {
 		return l.b.fail(ctx, err)
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.ended {
-		l.mu.Unlock()
 		return coord.ErrLeaseLost
 	}
 	if tag.RowsAffected() == 0 {
 		// Expired on the database's clock, and maybe taken over.
-		l.ended = true
-		l.mu.Unlock()
-		l.end()
+		l.endLocked()
+		l.lose()
 		return coord.ErrLeaseLost
 	}
-	l.mu.Unlock()
-	l.extend(start)
+	l.extendLocked(start)
 	return nil
 }
 
-func (l *lease) Release(ctx context.Context) error { return l.release(ctx) }
-
-func (l *lease) release(ctx context.Context) error {
+func (l *lease) Release(ctx context.Context) error {
 	l.mu.Lock()
 	if l.ended {
 		l.mu.Unlock()
 		return nil
 	}
-	l.ended = true
+	by := l.endLocked()
 	l.mu.Unlock()
-	err := l.free(ctx)
-	l.end()
-	if err != nil {
-		return l.b.fail(ctx, err)
-	}
-	return nil
+	return classify(ctx, l.finish(ctx, by))
 }
 
 // free frees the row, if this lease still holds it.
 func (l *lease) free(ctx context.Context) error {
 	var n int64
-	return l.b.pool.QueryRow(ctx, l.b.q.sql(release), l.key, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
+	return l.b.pool.QueryRow(ctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
 }
 
 // ---- leader election ----
@@ -337,7 +384,7 @@ func (e election) leader(ctx context.Context) (coord.NodeID, time.Duration, erro
 	var left int64
 	err := e.b.pool.QueryRow(ctx, e.b.q.sql(`
 SELECT node, (extract(epoch FROM expires_at - now()) * 1000000)::bigint FROM {leases}
-WHERE key = $1 AND holder IS NOT NULL AND expires_at > now()`), e.key()).Scan(&node, &left)
+WHERE key = $1 AND holder IS NOT NULL AND expires_at > now()`), storedKey(e.key())).Scan(&node, &left)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", -1, nil
 	}
@@ -383,6 +430,8 @@ func (e election) Observe(ctx context.Context) <-chan coord.NodeID {
 				case out <- id:
 				case <-ctx.Done():
 					return
+				case <-e.b.running.Done():
+					return
 				}
 				first, last = false, id
 				continue // read again: the leader may have changed while we were sending
@@ -396,11 +445,11 @@ func (e election) Observe(ctx context.Context) <-chan coord.NodeID {
 			case <-ctx.Done():
 				t.Stop()
 				return
-			}
-			t.Stop()
-			if e.b.closed() {
+			case <-e.b.running.Done():
+				t.Stop()
 				return
 			}
+			t.Stop()
 		}
 	}()
 	return out
