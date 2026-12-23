@@ -69,7 +69,7 @@ A `Principal` has a subject, a kind (user, service, API key or anonymous), an is
 | [`security/jwt`](https://pkg.go.dev/github.com/thec1oud/galleon/security/jwt) | `bearer` | JWTs from an OpenID Connect issuer or any published JWK set: an asymmetric signature, `iss`, `aud`, `exp` and `nbf` ([0205](/docs/decisions/0205-asymmetric-bearer-tokens)) |
 | [`security/apikey`](https://pkg.go.dev/github.com/thec1oud/galleon/security/apikey) | `apikey` | A key in the `X-API-Key` header, stored only as its digest and looked up through a seam |
 
-The bearer authenticator fetches the issuer's keys at start and refreshes them in the background. A token that no known key verifies triggers a fetch too, at most one a minute, and the requests waiting for it share it, so a key rotation doesn't fail a burst of requests. The node isn't ready until the keys are loaded.
+The bearer authenticator fetches the issuer's keys at start and refreshes them in the background. A token that no known key verifies triggers a fetch too, at most one every few seconds, and the requests waiting for it share it, so a key rotation doesn't fail a burst of requests. The node isn't ready until the keys are loaded.
 
 ## Operating context
 
@@ -111,7 +111,7 @@ func cancelOrder(ctx context.Context, in *CancelOrderIn) (*Order, error) {
 
 `Caller` returns the principal, `Context` the operating context, and `Scheme` how the caller authenticated. `Can` reports whether an action is allowed, `Require` returns the error to send if it isn't, and `CanEach` asks about many resources in one batch. Each decision is cached for the rest of the call, unless the resource has attributes or the decision carries obligations. Nothing is cached across calls ([0202](/docs/decisions/0202-cache-decisions-per-call)).
 
-A call made in process, with `Operations.Call`, runs as the principal of the call it was made from, or the one set for it with `security.WithPrincipal`. A call over HTTP or RPC always authenticates its own request ([0204](/docs/decisions/0204-in-process-calls-keep-their-caller)).
+A call made in process, with `Operations.Call`, runs as the principal of the call it was made from, or the one set for it with `security.WithPrincipal`. As the same principal it keeps the operating context too, resolved from the outer call's request. A call over HTTP or RPC always authenticates its own request ([0204](/docs/decisions/0204-in-process-calls-keep-their-caller)).
 
 ## Testing
 

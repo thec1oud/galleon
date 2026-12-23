@@ -378,10 +378,15 @@ func TestTheOldKeysStayWhenAFetchFails(t *testing.T) {
 	p := newIDP(t, rs)
 	a := startAuth(t, p)
 	p.failJWKS.Store(true)
-	if _, err := a.Authenticate(context.Background(), bearer(rotated.sign(t, nil, claims(map[string]any{"iss": p.srv.URL})))); errs.From(err).Code != security.CodeInvalidCredentials {
+	if _, err := a.Authenticate(context.Background(), bearer(rotated.sign(t, nil, claims(map[string]any{"iss": p.srv.URL})))); errs.From(err).Kind != errs.Unavailable {
 		t.Fatalf("unknown key while the issuer is down: %v", err)
 	}
-	if _, err := a.Authenticate(context.Background(), bearer(rs.sign(t, nil, claims(map[string]any{"iss": p.srv.URL})))); err != nil {
+	// Within the cooldown, the answer is the same without another fetch.
+	n := p.fetches.Load()
+	if _, err := a.Authenticate(context.Background(), p.token(t, rotated)); errs.From(err).Kind != errs.Unavailable || p.fetches.Load() != n {
+		t.Fatalf("again: %v, %d fetches", err, p.fetches.Load()-n)
+	}
+	if _, err := a.Authenticate(context.Background(), p.token(t, rs)); err != nil {
 		t.Fatalf("a known key while the issuer is down: %v", err)
 	}
 }

@@ -25,7 +25,8 @@ type engine struct {
 	providers   map[string]ContextProvider
 	decider     Decider // nil if none was set
 	obligations map[string]ObligationFunc
-	started     []any // the parts, for Start and Stop
+	parts       []any // every part, for ready
+	started     []any // the parts the module starts and stops
 }
 
 // Start starts the parts that hold resources, such as a key cache. If one
@@ -60,16 +61,30 @@ func (e *engine) stopFirst(ctx context.Context, n int) error {
 // seen reports whether the part at i is also at an earlier index, as one
 // value set as both resolver and decider is, so it starts once.
 func (e *engine) seen(i int) bool {
-	p := e.started[i]
-	if !reflect.TypeOf(p).Comparable() {
-		return false
+	return slices.ContainsFunc(e.started[:i], func(q any) bool { return same(q, e.started[i]) })
+}
+
+// same reports whether a and b are one value, without panicking on ones
+// that can't be compared.
+func same(a, b any) bool {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	return va.IsValid() && vb.IsValid() && va.Type() == vb.Type() && va.Comparable() && vb.Comparable() && a == b
+}
+
+// ready is the module's readiness gate: it fails while a part isn't ready,
+// such as an authenticator whose keys aren't loaded.
+func (m *module) ready(context.Context) error {
+	e := m.engine.Load()
+	if e == nil {
+		return errors.New("security: not started")
 	}
-	for _, q := range e.started[:i] {
-		if reflect.TypeOf(q) == reflect.TypeOf(p) && q == p {
-			return true
+	var errs []error
+	for _, p := range e.parts {
+		if r, ok := p.(interface{ Ready() error }); ok {
+			errs = append(errs, r.Ready())
 		}
 	}
-	return false
+	return errors.Join(errs...)
 }
 
 // inProcess reports whether a call was made in process, where the caller's
@@ -120,9 +135,12 @@ func (m *module) prepareAuthenticate(d *op.Descriptor) (op.Interceptor, error) {
 			if e == nil {
 				return nil, notStarted()
 			}
-			st := &state{e: e, call: call, chain: chain}
-			if p := inherited(ctx); p != nil && inProcess(call.Request) {
+			st := &state{e: e, call: call, chain: chain, origin: call.Request}
+			if p, origin := inherited(ctx); p != nil && inProcess(call.Request) {
 				st.principal = p
+				if origin != nil {
+					st.origin = origin
+				}
 			} else {
 				p, err := e.authenticate(ctx, st)
 				if err != nil {
@@ -146,6 +164,7 @@ func (e *engine) authenticate(ctx context.Context, st *state) (Principal, error)
 			var ee *errs.Error
 			if errors.As(err, &ee) && ee.Kind == errs.Unauthenticated {
 				st.challenge(i)
+				e.log.DebugContext(ctx, "security: credentials refused", "operation", st.call.Desc.ID, "scheme", e.auths[i].Scheme(), "error", err)
 				return nil, err
 			}
 			return nil, e.unavailable(ctx, "authentication", st.call, fmt.Errorf("scheme %q: %w", e.auths[i].Scheme(), err))
@@ -181,8 +200,8 @@ func (m *module) prepareResolve(d *op.Descriptor) (op.Interceptor, error) {
 				return nil, notStarted()
 			}
 			e := st.e
-			in := &inputs{e: e, names: names, p: st.principal, r: call.Request}
-			oc, err := e.resolver.Resolve(ctx, st.principal, call.Request, in)
+			in := &inputs{e: e, names: names, p: st.principal, r: st.origin}
+			oc, err := e.resolver.Resolve(ctx, st.principal, st.origin, in)
 			if err != nil {
 				var ee *errs.Error
 				if errors.As(err, &ee) {
