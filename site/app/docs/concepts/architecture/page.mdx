@@ -32,7 +32,7 @@ These planes exist today:
 | Errors | `errs` | One error type with a kind and a stable code, rendered as problem+json or a gRPC status |
 | Data | `data`, `pg` | Transactions on PostgreSQL through pgx, with replica routing and read-your-writes |
 | Migrations | `migrate`, `pg/sqlmigrate` | Applies schema changes once across the cluster, under a deploy policy |
-| Coordination | `coord`, `coord/local` | Locks, leader election, pub/sub, KV, counters and membership |
+| Coordination | `coord`, `coord/local`, `coord-pg` | Locks, leader election, pub/sub, KV, counters and membership, in one process or across a cluster on PostgreSQL |
 | Processes | `process` | Runs several copies of the app on one host, sharing ports |
 | Command line | `cli` | Runs the app's commands from its own binary: it serves, and `migrate status`, `plan` and `apply` act on its migrators ([0023](/docs/decisions/0023-commands-are-subcommands-of-the-apps-binary)) |
 
