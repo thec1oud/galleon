@@ -1,4 +1,4 @@
-# 0103. Let a coordination backend own its config and lifecycle through the app
+# 0027. Let a coordination backend own its config and lifecycle through the app
 
 Status: Proposed
 Date: 2026-10-22

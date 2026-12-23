@@ -1,4 +1,4 @@
-# 0101. Keep coord-pg's leases as rows judged on the database's clock, fenced by one durable epoch
+# 0025. Keep coord-pg's leases as rows judged on the database's clock, fenced by one durable epoch
 
 Status: Proposed
 Date: 2026-10-22

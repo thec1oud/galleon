@@ -1,4 +1,4 @@
-# 0102. Keep coord-pg's pub/sub at-most-once over LISTEN/NOTIFY, with a channel per topic
+# 0026. Keep coord-pg's pub/sub at-most-once over LISTEN/NOTIFY, with a channel per topic
 
 Status: Proposed
 Date: 2026-10-22
