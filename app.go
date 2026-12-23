@@ -85,6 +85,8 @@ func Name(name string) Option { return func(s *settings) { s.name = name } }
 // is a Module, it is installed first, before the modules given to Modules,
 // so it can read its own config section; if it is a Starter, it starts
 // before every provider, and if it is a Stopper, it stops after them all.
+// One that has nothing to start is stopped even if the app never starts, or
+// New fails.
 func Coordination(b coord.Backend) Option { return func(s *settings) { s.backend = b } }
 
 func Modules(m ...Module) Option { return func(s *settings) { s.modules = append(s.modules, m...) } }
@@ -329,9 +331,12 @@ func New(opts ...Option) (*App, error) {
 	return a, nil
 }
 
-// failBoot releases the telemetry providers the app was handed, since no App
-// is returned to shut them down later.
+// failBoot releases the coordination backend and the telemetry providers the
+// app was handed, since no App is returned to shut them down later.
 func (a *App) failBoot(err error) error {
+	if serr := a.stopUnstartedBackend(context.Background()); serr != nil {
+		err = errors.Join(err, serr)
+	}
 	if terr := shutdownTelemetry(context.Background(), &a.settings); terr != nil {
 		return errors.Join(err, terr)
 	}
@@ -534,12 +539,13 @@ func (a *App) Shutdown(ctx context.Context) error {
 	switch a.state {
 	case stateStarted:
 	case stateBuilt:
-		// Never started: nothing to drain or stop, but the telemetry
-		// providers the app was handed still need flushing. Shutdown is
-		// final, so the app can't be started afterwards.
+		// Never started: nothing to drain, but a backend that connected when
+		// it was made still needs stopping, and the telemetry providers the
+		// app was handed still need flushing. Shutdown is final, so the app
+		// can't be started afterwards.
 		a.state = stateStopped
 		a.mu.Unlock()
-		return shutdownTelemetry(ctx, &a.settings)
+		return errors.Join(a.stopUnstartedBackend(ctx), shutdownTelemetry(ctx, &a.settings))
 	case stateMigrating:
 		a.mu.Unlock()
 		return errors.New("galleon: Shutdown called while WithMigrations runs; it stops what it started when its function returns")
@@ -610,16 +616,46 @@ func (a *App) stopAll(ctx context.Context) error {
 	a.migrationsHandle.set(nil, nil)
 	// The backend stops last: providers and hooks may release leases or
 	// leave membership through it as they stop.
-	if s, ok := a.backend.(Stopper); ok && a.backendStarted {
-		sctx, cancel := context.WithTimeout(ctx, a.settings.stopTimeout)
-		err := s.Stop(sctx)
-		cancel()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("stopping coordination backend %q: %w", a.backend.Capabilities().Name, err))
+	if a.backendStarted {
+		if err := a.stopBackend(ctx); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	a.backendStarted = false
 	return errors.Join(errs...)
+}
+
+// backendStopTime is what the backend has to stop in when those before it
+// used up the time there was. Leases it can't release in it keep other nodes
+// waiting for their whole TTL.
+const backendStopTime = 5 * time.Second
+
+func (a *App) stopBackend(ctx context.Context) error {
+	s, ok := a.backend.(Stopper)
+	if !ok {
+		return nil
+	}
+	least := min(backendStopTime, a.settings.stopTimeout)
+	if d, ok := ctx.Deadline(); ctx.Err() != nil || ok && time.Until(d) < least {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), least)
+		defer cancel()
+	}
+	sctx, cancel := context.WithTimeout(ctx, a.settings.stopTimeout)
+	defer cancel()
+	if err := s.Stop(sctx); err != nil {
+		return fmt.Errorf("stopping coordination backend %q: %w", a.backend.Capabilities().Name, err)
+	}
+	return nil
+}
+
+// stopUnstartedBackend stops, in an app that never started, a backend that
+// has nothing to start, and so may have connected when it was made.
+func (a *App) stopUnstartedBackend(ctx context.Context) error {
+	if _, ok := a.backend.(Starter); ok {
+		return nil
+	}
+	return a.stopBackend(ctx)
 }
 
 func (a *App) runHook(ctx context.Context, h hook, kind string) error {

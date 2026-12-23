@@ -14,8 +14,9 @@ import (
 )
 
 // grant takes a free or expired lease row, adding one to its token, and
-// tells waiters and observers. When the key is held, it returns no token,
-// and how many microseconds the holder's lease has left, if the
+// tells waiters and observers. It returns the store's epoch with the token,
+// since the schema may have been created again since this node started. When
+// the key is held, it returns no token, and how many microseconds the holder's lease has left, if the
 // statement's snapshot has the row.
 const grant = `
 WITH got AS (
@@ -28,7 +29,7 @@ WITH got AS (
 ), told AS (
 	SELECT pg_notify($5, $6) FROM got
 )
-SELECT (SELECT token FROM got), (SELECT count(*) FROM told),
+SELECT (SELECT token FROM got), (SELECT epoch FROM {meta}), (SELECT count(*) FROM told),
 	(SELECT (extract(epoch FROM expires_at - now()) * 1000000)::bigint FROM {leases}
 		WHERE key = $1 AND NOT EXISTS (SELECT 1 FROM got))`
 
@@ -155,7 +156,7 @@ func (b *Backend) tryAcquire(ctx context.Context, key string, ttl time.Duration)
 	var token, left *int64
 	var told int64
 	err := b.pool.QueryRow(ctx, b.q.sql(grant), l.stored, l.holder, string(b.node), micros(ttl), b.events, "l"+keyHash(key)).
-		Scan(&token, &told, &left)
+		Scan(&token, &l.epoch, &told, &left)
 	if err != nil {
 		if !pgconn.SafeToRetry(err) {
 			// The database may have granted it, as when ctx ended meanwhile,
@@ -224,6 +225,7 @@ type lease struct {
 	stored string // the key as the row has it
 	holder string
 	token  uint64
+	epoch  string
 	ttl    time.Duration
 	lost   chan struct{}
 
@@ -238,7 +240,7 @@ type lease struct {
 
 func (l *lease) Key() string           { return l.key }
 func (l *lease) Token() uint64         { return l.token }
-func (l *lease) Epoch() string         { return l.b.epoch }
+func (l *lease) Epoch() string         { return l.epoch }
 func (l *lease) Lost() <-chan struct{} { return l.lost }
 
 // guard is how long before its deadline a lease that wasn't renewed ends.

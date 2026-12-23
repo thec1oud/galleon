@@ -176,6 +176,12 @@ func (c *Config) pool() (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, errors.New("dsn can't be parsed: check its syntax")
 	}
+	// Whatever the database defaults to. A startup parameter would be
+	// refused by some connection poolers.
+	pc.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, `SET default_transaction_isolation TO 'read committed'`)
+		return err
+	}
 	return pc, nil
 }
 
@@ -183,6 +189,10 @@ const (
 	// CodeNoDatabase is FailedPrecondition: the backend was started with
 	// neither a pool (UsePool) nor a DSN.
 	CodeNoDatabase = "coord_pg.no_database"
+	// CodeIsolation is FailedPrecondition: the pool given to the backend
+	// has a default_transaction_isolation other than read committed, which
+	// would fail writes that should wait for each other.
+	CodeIsolation = "coord_pg.isolation"
 	// CodeNotStarted is FailedPrecondition: the backend was used before
 	// Start.
 	CodeNotStarted = "coord_pg.not_started"
@@ -239,6 +249,11 @@ type Backend struct {
 	stop    context.CancelFunc // ends the background loops
 	loops   sync.WaitGroup     // the loops, and the calls Stop waits for; see begin
 	sweep   chan struct{}      // asks the sweeper to run now
+
+	// writes has a slot for each key-value write that may hold one of the
+	// pool's connections. Writes queue for one row, and must leave
+	// connections for renewing leases and membership.
+	writes chan struct{}
 }
 
 type state uint8
@@ -254,7 +269,8 @@ type Option func(*Backend)
 
 // UsePool coordinates through pool, which the caller keeps and closes after
 // the backend stops. The backend also opens one connection of its own, with
-// pool's settings, to listen on.
+// pool's settings, to listen on. The pool's connections must default to read
+// committed isolation, as PostgreSQL's do (CodeIsolation).
 func UsePool(pool *pgxpool.Pool) Option { return func(b *Backend) { b.pool = pool } }
 
 // WithNodeID overrides the generated node ID.
@@ -398,6 +414,15 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 			b.pool, b.ownPool = nil, false
 		}
 	}()
+	var isolation string
+	if err := b.pool.QueryRow(ctx, `SELECT current_setting('default_transaction_isolation')`).Scan(&isolation); err != nil {
+		return b.fail(ctx, err)
+	}
+	if isolation != "read committed" {
+		return errs.New(errs.FailedPrecondition, CodeIsolation,
+			fmt.Sprintf("the coordination backend's pool defaults to %s isolation: it needs read committed", isolation))
+	}
+	b.writes = make(chan struct{}, max(1, int(b.pool.Config().MaxConns)/4))
 	b.q = newQueries(b.cfg.Schema)
 	b.events = channelName(b.cfg.Schema, "e", "")
 	if b.epoch, err = b.install(ctx); err != nil {

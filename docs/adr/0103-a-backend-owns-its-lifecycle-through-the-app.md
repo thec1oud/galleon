@@ -21,7 +21,9 @@ the app when it implements the kernel's own interfaces:
   modules given to `galleon.Modules`, so it reads its own config section;
 - one that is a `galleon.Starter` starts before every provider, and a start
   that fails fails the app's;
-- one that is a `galleon.Stopper` stops after every provider and stop hook.
+- one that is a `galleon.Stopper` stops after every provider and stop hook,
+  and has a few seconds of its own when they used up the shutdown's time. One
+  that has nothing to start is stopped even if the app never started.
 
 Installing the same backend in `galleon.Modules` as well fails boot with a
 message saying why.

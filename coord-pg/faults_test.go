@@ -827,3 +827,161 @@ func TestManyTopicsSurviveAReconnect(t *testing.T) {
 		}
 	}
 }
+
+// A node that runs on while the schema is dropped and created again reports
+// the new store's epoch with the new store's tokens.
+func TestALeaseReportsTheEpochItsTokenIsFrom(t *testing.T) {
+	schema := store(t)
+	a := node(t, schema)
+	old, _, err := a.Locks().TryAcquire(ctx(t), "k", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sharedPool(t).Exec(ctx(t), `DROP SCHEMA `+pgx.Identifier{schema}.Sanitize()+` CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	b := node(t, schema)
+	la, ok, err := a.Locks().TryAcquire(ctx(t), "a", time.Minute)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	lb, ok, err := b.Locks().TryAcquire(ctx(t), "b", time.Minute)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if la.Epoch() != lb.Epoch() || la.Epoch() == old.Epoch() {
+		t.Fatalf("epochs %q and %q, and %q before", la.Epoch(), lb.Epoch(), old.Epoch())
+	}
+}
+
+// A key's TTL starts when it is written, not when its write began to wait;
+// and while writes wait, leases are still renewed.
+func TestWritesThatWaitForTheStore(t *testing.T) {
+	schema := store(t)
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: testkit.PackageDSN(t), Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	l, _, err := b.Locks().TryAcquire(ctx(t), "lease", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := sharedPool(t).Begin(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx(t), `SELECT 1 FROM `+table(schema, "meta")+` FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	const writers = 64
+	done := make(chan error, writers)
+	writeCtx := ctx(t)
+	for i := range writers {
+		go func() {
+			_, err := b.KV().Put(writeCtx, fmt.Sprint("k", i), nil, coord.WithTTL(500*time.Millisecond))
+			if err == nil {
+				_, err = b.KV().Get(writeCtx, fmt.Sprint("k", i))
+			}
+			done <- err
+		}()
+	}
+	time.Sleep(700 * time.Millisecond)
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := l.Renew(rctx); err != nil {
+		t.Fatalf("Renew while writes wait = %v", err)
+	}
+	if err := tx.Rollback(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	for range writers {
+		if err := <-done; err != nil {
+			t.Fatalf("a key with a TTL of 500ms, right after its Put: %v", err)
+		}
+	}
+}
+
+// A pool whose isolation would fail writes that should wait is refused, and
+// one the backend opens itself isn't left with it.
+func TestIsolation(t *testing.T) {
+	cfg := sharedPool(t).Config()
+	cfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "serializable"
+	p, err := pgxpool.NewWithConfig(ctx(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	err = coordpg.New(coordpg.UsePool(p), coordpg.WithConfig(coordpg.Config{Schema: store(t)})).Start(ctx(t))
+	if !errors.Is(err, errs.New(errs.FailedPrecondition, coordpg.CodeIsolation, "")) {
+		t.Fatalf("Start = %v", err)
+	}
+	u, err := url.Parse(testkit.PackageDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("default_transaction_isolation", "serializable")
+	u.RawQuery = q.Encode()
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: u.String(), Schema: store(t)}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A store that went back in time, as after a restore, closes its watchers.
+func TestAWatcherAheadOfTheStoreIsClosed(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	if _, err := sharedPool(t).Exec(ctx(t), `UPDATE `+table(schema, "meta")+` SET kv_revision = 100`); err != nil {
+		t.Fatal(err)
+	}
+	events, err := b.KV().Watch(ctx(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sharedPool(t).Exec(ctx(t), `UPDATE `+table(schema, "meta")+` SET kv_revision = 40`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.KV().Put(ctx(t), "k", nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev, ok := <-events:
+		if ok {
+			t.Fatalf("event %+v", ev)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watch stayed open")
+	}
+}
+
+// A counter stamped far in the future, by a clock since set back, doesn't
+// go on counting there.
+func TestACounterSurvivesTheClockBeingSetBack(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	add := func(want int64) {
+		t.Helper()
+		if n, err := b.Counters().Add(ctx(t), "k", 1, time.Hour); err != nil || n != want {
+			t.Fatalf("Add = %d, %v, want %d", n, err, want)
+		}
+	}
+	shift := func(hours int) {
+		t.Helper()
+		if _, err := sharedPool(t).Exec(ctx(t), `UPDATE `+table(schema, "counters")+` SET window_start = window_start + $1::bigint * 3600000000`, hours); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(1)
+	add(2)
+	shift(1) // the next window: this statement may have begun before it
+	add(3)
+	shift(4)
+	add(1)
+	add(2)
+}

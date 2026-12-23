@@ -20,23 +20,28 @@ import (
 const lockRevision = `SELECT kv_revision FROM {meta} FOR UPDATE`
 
 // A key with an expiry in the past is absent, whether or not the sweeper
-// has deleted it yet.
-const live = `(expires_at IS NULL OR expires_at > now())`
+// has deleted it yet. A write judges that, and starts a key's TTL, by the
+// clock once it holds the lock (clock): now() is from before it waited.
+const (
+	live      = `(expires_at IS NULL OR expires_at > now())`
+	clock     = `t AS MATERIALIZED (SELECT clock_timestamp() AS now)`
+	liveAtNow = `(expires_at IS NULL OR expires_at > t.now)`
+)
 
 // put writes a key when its condition holds: $5 is 0 for none, 1 for
 // IfAbsent and 2 for IfRevision($6). It returns no revision when the
 // condition fails. A key that expired and wasn't swept yet is deleted first,
 // with a revision and an event of its own, as the sweeper would have.
 const put = `
-WITH cur AS (
-	SELECT revision FROM {kv} WHERE key = $1 AND ` + live + `
+WITH ` + clock + `, cur AS (
+	SELECT revision FROM {kv}, t WHERE key = $1 AND ` + liveAtNow + `
 ), ok AS (
 	SELECT 1 WHERE CASE $5::int
 		WHEN 1 THEN NOT EXISTS (SELECT 1 FROM cur)
 		WHEN 2 THEN EXISTS (SELECT 1 FROM cur WHERE revision = $6)
 		ELSE true END
 ), dead AS (
-	SELECT 1 FROM {kv} WHERE key = $1 AND NOT ` + live + `
+	SELECT 1 FROM {kv}, t WHERE key = $1 AND NOT ` + liveAtNow + `
 ), rev AS (
 	UPDATE {meta} SET kv_revision = kv_revision + 1 + (SELECT count(*) FROM dead)
 	WHERE EXISTS (SELECT 1 FROM ok) RETURNING kv_revision AS r
@@ -44,7 +49,7 @@ WITH cur AS (
 	INSERT INTO {history} (revision, key, value, deleted) SELECT r - 1, $1, NULL, true FROM rev, dead
 ), wrote AS (
 	INSERT INTO {kv} (key, value, revision, expires_at)
-	SELECT $1, $2, r, CASE WHEN $3::bigint > 0 THEN now() + $3::bigint * interval '1 microsecond' END FROM rev
+	SELECT $1, $2, r, CASE WHEN $3::bigint > 0 THEN t.now + $3::bigint * interval '1 microsecond' END FROM rev, t
 	ON CONFLICT (key) DO UPDATE SET value = excluded.value, revision = excluded.revision, expires_at = excluded.expires_at
 	RETURNING revision
 ), logged AS (
@@ -57,8 +62,8 @@ SELECT (SELECT revision FROM wrote), (SELECT count(*) FROM told)`
 // del deletes a live key, if its revision is $3 when that isn't 0. It
 // reports whether the key was live, and whether it was deleted.
 const del = `
-WITH cur AS (
-	SELECT revision FROM {kv} WHERE key = $1 AND ` + live + `
+WITH ` + clock + `, cur AS (
+	SELECT revision FROM {kv}, t WHERE key = $1 AND ` + liveAtNow + `
 ), ok AS (
 	SELECT 1 FROM cur WHERE $3::bigint = 0 OR revision = $3
 ), rev AS (
@@ -161,7 +166,7 @@ func (k kv) Put(ctx context.Context, key string, value []byte, opts ...coord.Put
 	var told int64
 	batch.Queue(k.b.q.sql(put), key, value, micros(o.TTL), k.b.events, cond, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&rev, &told) })
-	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
+	if err := k.b.write(ctx, batch); err != nil {
 		return 0, k.b.fail(ctx, err)
 	}
 	if rev == nil {
@@ -187,13 +192,26 @@ func (k kv) Delete(ctx context.Context, key string, opts ...coord.PutOption) err
 	var gone, told int64
 	batch.Queue(k.b.q.sql(del), key, k.b.events, int64(o.IfRevision), "k"+key).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&existed, &gone, &told) })
-	if err := k.b.pool.SendBatch(ctx, batch).Close(); err != nil {
+	if err := k.b.write(ctx, batch); err != nil {
 		return k.b.fail(ctx, err)
 	}
 	if o.IfRevision != 0 && gone == 0 {
 		return coord.ErrRevisionMismatch
 	}
 	return nil
+}
+
+// write sends a write once it has one of the slots for them.
+func (b *Backend) write(ctx context.Context, batch *pgx.Batch) error {
+	select {
+	case b.writes <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.running.Done():
+		return coord.ErrClosed
+	}
+	defer func() { <-b.writes }()
+	return b.pool.SendBatch(ctx, batch).Close()
 }
 
 // sweepAt has the sweeper run once d has passed, for a key this node wrote
@@ -311,7 +329,7 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 			case err != nil:
 				k.b.log.Warn("coordination watch read failed; retrying", "prefix", prefix, "error", err)
 			case gap:
-				k.b.log.Warn("coordination watch fell behind the kept history, and is closed", "prefix", prefix, "revision", cursor)
+				k.b.log.Warn("coordination watch missed changes that are no longer kept, and is closed", "prefix", prefix, "revision", cursor)
 				return
 			default:
 				for _, ev := range events {
@@ -378,7 +396,9 @@ FROM top CROSS JOIN low LEFT JOIN LATERAL (
 		if err := rows.Scan(&top, &low, &rev, &key, &value, &deleted); err != nil {
 			return nil, 0, false, false, err
 		}
-		if top > cursor && (low == nil || *low > cursor+1) {
+		// A store that lost its last changes, in a failover or a restore,
+		// counts again from below the cursor.
+		if top < cursor || top > cursor && (low == nil || *low > cursor+1) {
 			return nil, 0, false, true, nil
 		}
 		next = top
@@ -420,9 +440,10 @@ func (c counters) Add(ctx context.Context, key string, delta int64, window time.
 INSERT INTO {counters} AS c (key, window_us, window_start, value)
 SELECT $1, $3::bigint, (floor(extract(epoch FROM now()) * 1000000 / $3::bigint) * $3::bigint)::bigint, $2::bigint
 ON CONFLICT (key, window_us) DO UPDATE SET
-	-- A statement that began in an earlier window than the row's counts in the row's.
-	value = CASE WHEN c.window_start >= excluded.window_start THEN c.value + excluded.value ELSE excluded.value END,
-	window_start = greatest(c.window_start, excluded.window_start)
+	-- A statement that began just before the row's window counts in it. One
+	-- further ahead is from before the database's clock was set back.
+	value = CASE WHEN c.window_start - excluded.window_start IN (0, c.window_us) THEN c.value + excluded.value ELSE excluded.value END,
+	window_start = CASE WHEN c.window_start - excluded.window_start = c.window_us THEN c.window_start ELSE excluded.window_start END
 RETURNING value`), storedKey(key), delta, micros(window)).Scan(&n)
 	if err != nil {
 		return 0, c.b.fail(ctx, err)
