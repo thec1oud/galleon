@@ -59,7 +59,12 @@ func (lk locker) TryAcquire(ctx context.Context, key string, ttl time.Duration) 
 	if err := checkTTL(ttl); err != nil {
 		return nil, false, err
 	}
-	l, _, err := lk.b.tryAcquire(ctx, key, ttl)
+	lctx, cancel := limited(ctx)
+	defer cancel()
+	l, _, err := lk.b.tryAcquire(lctx, key, ttl)
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		err = classify(ctx, err) // callTimeout, not the caller's
+	}
 	if err != nil || l == nil {
 		return nil, false, err
 	}
@@ -322,7 +327,9 @@ func (l *lease) Renew(ctx context.Context) error {
 		return err
 	}
 	start := time.Now()
-	tag, err := l.b.vital.Exec(ctx, l.b.q.sql(renew), l.stored, l.holder, micros(l.ttl))
+	vctx, cancel := context.WithTimeout(ctx, vitalTimeout)
+	defer cancel()
+	tag, err := l.b.vital.Exec(vctx, l.b.q.sql(renew), l.stored, l.holder, micros(l.ttl))
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err != nil {
@@ -345,7 +352,7 @@ func (l *lease) Renew(ctx context.Context) error {
 
 // Release ends the lease and frees its key. If the database can't be told,
 // it returns the error, and the key is freed in the background or by its
-// expiry; calling it again tries again.
+// expiry; calling it again tries again, until the backend stops.
 func (l *lease) Release(ctx context.Context) error {
 	l.mu.Lock()
 	l.endLocked()
@@ -366,7 +373,9 @@ func (l *lease) Release(ctx context.Context) error {
 // free frees the row, if this lease holds it, and reports whether it did.
 func (l *lease) free(ctx context.Context) (bool, error) {
 	var n int64
-	err := l.b.vital.QueryRow(ctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
+	vctx, cancel := context.WithTimeout(ctx, vitalTimeout)
+	defer cancel()
+	err := l.b.vital.QueryRow(vctx, l.b.q.sql(release), l.stored, l.holder, l.b.events, "l"+keyHash(l.key)).Scan(&n)
 	if err == nil {
 		l.mu.Lock()
 		l.freed = true

@@ -449,6 +449,51 @@ func TestTheListenerNoticesASilentConnection(t *testing.T) {
 	}
 }
 
+// Statements on connections that vanished are given up, so that calls without
+// a deadline neither hang nor keep leases from being renewed.
+func TestCallsOnVanishedConnectionsAreGivenUp(t *testing.T) {
+	schema := store(t)
+	p := newProxy(t, 0)
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: p.dsn, Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	l, _, err := b.Locks().TryAcquire(ctx(t), "k", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.drop()
+	unavailable := errs.New(errs.Unavailable, coordpg.CodeUnavailable, "")
+	var wg sync.WaitGroup
+	for name, call := range map[string]func() error{
+		"Put":     func() error { _, err := b.KV().Put(context.Background(), "k", nil); return err },
+		"Publish": func() error { return b.PubSub().Publish(context.Background(), "t", nil) },
+		"TryAcquire": func() error {
+			_, _, err := b.Locks().TryAcquire(context.Background(), "other", time.Minute)
+			return err
+		},
+		"Renew": func() error { return l.Renew(context.Background()) },
+	} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			// Some find a connection made since.
+			if err := call(); err != nil && !errors.Is(err, unavailable) {
+				t.Errorf("%s = %v", name, err)
+			}
+			if d := time.Since(start); d > 14*time.Second {
+				t.Errorf("%s took %s", name, d)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := l.Renew(ctx(t)); err != nil {
+		t.Fatalf("Renew on new connections = %v", err)
+	}
+}
+
 // Stop on a database that no longer answers returns when its context ends.
 func TestStopHonoursItsContextWhenTheDatabaseIsGone(t *testing.T) {
 	p := newProxy(t, 0)
