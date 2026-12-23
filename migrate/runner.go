@@ -203,6 +203,10 @@ type PlanReport struct {
 	StatusErr error
 	// Refused is why the policy would refuse the plan, or nil.
 	Refused error
+	// AheadTolerated reports that the database is ahead of this build and
+	// the policy tolerates it, so Apply runs nothing, whatever the plan
+	// lists. An offline plan doesn't know.
+	AheadTolerated bool
 }
 
 // MaxRisk is the risk the policy takes the plan to have: its steps'
@@ -251,9 +255,10 @@ func (r *Runner) Plan(ctx context.Context, offline bool) []PlanReport {
 		// pinned. Apply, which reads the status under the lock, fails
 		// outright on such an error.
 		pending := err != nil || st.State == Pending
+		rep.AheadTolerated = err == nil && st.State == Ahead && r.policy.TolerateAhead
 		rep.Unplanned = unplanned(pl, pending)
 		rep.Refused = r.stateRefusal(m.Name(), st, err)
-		if rep.Refused == nil {
+		if rep.Refused == nil && !rep.AheadTolerated {
 			rep.Refused = r.policy.check(m.Name(), pl, pending, rep.StatusErr)
 		}
 		out = append(out, rep)
