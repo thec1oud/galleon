@@ -1,6 +1,6 @@
 # 0026. Keep coord-pg's pub/sub at-most-once over LISTEN/NOTIFY, with a channel per topic
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

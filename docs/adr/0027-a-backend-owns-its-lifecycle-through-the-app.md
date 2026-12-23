@@ -1,6 +1,6 @@
 # 0027. Let a coordination backend own its config and lifecycle through the app
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

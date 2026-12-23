@@ -1,6 +1,6 @@
 # 0025. Keep coord-pg's leases as rows judged on the database's clock, fenced by one durable epoch
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context
