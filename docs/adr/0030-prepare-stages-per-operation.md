@@ -1,4 +1,4 @@
-# 0203. Prepare each module's pipeline stage once per operation, at boot
+# 0030. Prepare each module's pipeline stage once per operation, at boot
 
 Status: Proposed
 Date: 2026-10-22

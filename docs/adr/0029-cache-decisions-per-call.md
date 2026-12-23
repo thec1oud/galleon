@@ -1,4 +1,4 @@
-# 0202. Cache authorization decisions per call only, and leave longer caching to the engine
+# 0029. Cache authorization decisions per call only, and leave longer caching to the engine
 
 Status: Proposed
 Date: 2026-10-22

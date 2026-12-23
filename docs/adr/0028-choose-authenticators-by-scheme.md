@@ -1,4 +1,4 @@
-# 0201. Choose each operation's authenticators by scheme, and stop at invalid credentials
+# 0028. Choose each operation's authenticators by scheme, and stop at invalid credentials
 
 Status: Proposed
 Date: 2026-10-22

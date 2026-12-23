@@ -1,4 +1,4 @@
-# 0205. Verify bearer tokens only with an issuer's published asymmetric keys
+# 0032. Verify bearer tokens only with an issuer's published asymmetric keys
 
 Status: Proposed
 Date: 2026-10-22

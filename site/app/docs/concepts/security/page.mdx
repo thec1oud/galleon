@@ -37,7 +37,7 @@ func Security() galleon.Module {
 | 5b | pre-authorize | `Decider` | Decides the action alone, before the body is read | `403`, or `401` if anonymous |
 | 8 | authorize | `Decider` | Decides the action on the resource the decoded input names | `403`, or `401` if anonymous |
 
-Each stage is prepared for each operation at boot, so an operation that doesn't need one skips it: a public operation never reaches the decider ([0203](/docs/decisions/0203-prepare-stages-per-operation)). If an authenticator, resolver, context provider or decider fails, so does the call, with `503` (`security.unavailable`); a failure never allows it. A resolver can also refuse a call with an error of its own, by returning an `errs.Error`. The [error reference](/docs/reference/errors) lists every code.
+Each stage is prepared for each operation at boot, so an operation that doesn't need one skips it: a public operation never reaches the decider ([0030](/docs/decisions/0030-prepare-stages-per-operation)). If an authenticator, resolver, context provider or decider fails, so does the call, with `503` (`security.unavailable`); a failure never allows it. A resolver can also refuse a call with an error of its own, by returning an `errs.Error`. The [error reference](/docs/reference/errors) lists every code.
 
 ## Declaring what an operation needs
 
@@ -56,7 +56,7 @@ Boot fails on a declaration no caller could satisfy: a scheme no authenticator h
 
 ## Identity
 
-An `Authenticator` handles one scheme, such as `bearer` or `apikey`. An operation's authenticators run in order ([0201](/docs/decisions/0201-choose-authenticators-by-scheme)):
+An `Authenticator` handles one scheme, such as `bearer` or `apikey`. An operation's authenticators run in order ([0028](/docs/decisions/0028-choose-authenticators-by-scheme)):
 
 - one that finds no credentials of its scheme returns `ErrNoCredentials`, and the next one runs;
 - credentials that are present but don't verify stop the chain with `401`, even on a public operation;
@@ -66,7 +66,7 @@ A `Principal` has a subject, a kind (user, service, API key or anonymous), an is
 
 | Package | Scheme | Verifies |
 |---|---|---|
-| [`security/jwt`](https://pkg.go.dev/github.com/thec1oud/galleon/security/jwt) | `bearer` | JWTs from an OpenID Connect issuer or any published JWK set: an asymmetric signature, `iss`, `aud`, `exp` and `nbf` ([0205](/docs/decisions/0205-asymmetric-bearer-tokens)) |
+| [`security/jwt`](https://pkg.go.dev/github.com/thec1oud/galleon/security/jwt) | `bearer` | JWTs from an OpenID Connect issuer or any published JWK set: an asymmetric signature, `iss`, `aud`, `exp` and `nbf` ([0032](/docs/decisions/0032-asymmetric-bearer-tokens)) |
 | [`security/apikey`](https://pkg.go.dev/github.com/thec1oud/galleon/security/apikey) | `apikey` | A key in the `X-API-Key` header, stored only as its digest and looked up through a seam |
 
 The bearer authenticator fetches the issuer's keys at start and refreshes them in the background. A token that no known key verifies triggers a fetch too, at most one every few seconds, and the requests waiting for it share it, so a key rotation doesn't fail a burst of requests. The node isn't ready until the keys are loaded.
@@ -109,9 +109,9 @@ func cancelOrder(ctx context.Context, in *CancelOrderIn) (*Order, error) {
 }
 ```
 
-`Caller` returns the principal, `Context` the operating context, and `Scheme` how the caller authenticated. `Can` reports whether an action is allowed, `Require` returns the error to send if it isn't, and `CanEach` asks about many resources in one batch. Each decision is cached for the rest of the call, unless the resource has attributes or the decision carries obligations. Nothing is cached across calls ([0202](/docs/decisions/0202-cache-decisions-per-call)).
+`Caller` returns the principal, `Context` the operating context, and `Scheme` how the caller authenticated. `Can` reports whether an action is allowed, `Require` returns the error to send if it isn't, and `CanEach` asks about many resources in one batch. Each decision is cached for the rest of the call, unless the resource has attributes or the decision carries obligations. Nothing is cached across calls ([0029](/docs/decisions/0029-cache-decisions-per-call)).
 
-A call made in process, with `Operations.Call`, runs as the principal of the call it was made from, or the one set for it with `security.WithPrincipal`. As the same principal it keeps the operating context too, resolved from the outer call's request. A call over HTTP or RPC always authenticates its own request ([0204](/docs/decisions/0204-in-process-calls-keep-their-caller)).
+A call made in process, with `Operations.Call`, runs as the principal of the call it was made from, or the one set for it with `security.WithPrincipal`. As the same principal it keeps the operating context too, resolved from the outer call's request. A call over HTTP or RPC always authenticates its own request ([0031](/docs/decisions/0031-in-process-calls-keep-their-caller)).
 
 ## Testing
 
@@ -129,4 +129,4 @@ A call made in process, with `Operations.Call`, runs as the principal of the cal
 
 - The seams follow no one identity system's shape, so any IAM can fill them ([0021](/docs/decisions/0021-generic-authorization-seams)), and their query is the AuthZEN standard's ([0006](/docs/decisions/0006-standards-are-the-seams)).
 - The action is checked before decode and the resource after, so a caller without permission learns nothing from validation errors ([0021](/docs/decisions/0021-generic-authorization-seams)).
-- Every declaration mistake fails boot, not the first call ([0010](/docs/decisions/0010-fail-at-boot), [0203](/docs/decisions/0203-prepare-stages-per-operation)).
+- Every declaration mistake fails boot, not the first call ([0010](/docs/decisions/0010-fail-at-boot), [0030](/docs/decisions/0030-prepare-stages-per-operation)).
