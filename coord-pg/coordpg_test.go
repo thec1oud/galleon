@@ -309,9 +309,12 @@ func TestAWatcherBehindTheHistoryIsClosed(t *testing.T) {
 		if _, err := b.KV().Put(ctx(t), fmt.Sprint("k", i), nil); err != nil {
 			t.Fatal(err)
 		}
+		if i == 0 {
+			// Let the watcher read k0 alone. It holds it until the test takes
+			// it, and reads nothing more; the rest of the history goes.
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
-	// The watcher holds k0 until it is read; the rest of the history goes.
-	time.Sleep(200 * time.Millisecond)
 	if _, err := sharedPool(t).Exec(ctx(t), `DELETE FROM `+pgx.Identifier{schema, "kv_history"}.Sanitize()); err != nil {
 		t.Fatal(err)
 	}
@@ -324,10 +327,10 @@ func TestAWatcherBehindTheHistoryIsClosed(t *testing.T) {
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				if len(got) == 3 && got[2] == "k3" {
-					t.Fatalf("got %v: the gap went unnoticed", got)
-				}
 				return
+			}
+			if ev.Entry.Key == "k3" {
+				t.Fatalf("got k3 after %v: the gap went unnoticed", got)
 			}
 			got = append(got, ev.Entry.Key)
 		case <-timeout:
