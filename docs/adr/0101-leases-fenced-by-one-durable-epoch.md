@@ -33,12 +33,11 @@ and then a fenced resource sees a new epoch take over, as it does for the
 in-process backend.
 
 The holder measures its deadline from just before the statement that
-granted or renewed the lease, which falls before the row's expiry. A lease
-that isn't renewed is released shortly before that deadline (a tenth of its
-TTL, at most 100ms), and `Lost()` closes once the release returns, never
-after the deadline. That is rule 3's first guarantee for a holder whose
-process keeps running; for one that is paused, the fencing token is the
-guarantee.
+granted or renewed the lease, which falls before the row's expiry. `Lost()`
+closes shortly before that deadline (a tenth of the TTL, at most 100ms) when
+the lease isn't renewed, and the key is freed only after it has closed. That
+is rule 3's first guarantee for a holder whose process keeps running; for
+one that is paused, the fencing token is the guarantee.
 
 Advisory locks are kept for one thing: transaction-level, to let one node
 create the schema while others starting at the same time wait.
@@ -54,6 +53,9 @@ create the schema while others starting at the same time wait.
 - A lease ends slightly before its full TTL when it isn't renewed, so
   holders should renew well before the end, as the migration runner does at
   every quarter.
+- The guarantees last as long as the database's commits. A failover to an
+  asynchronous standby that lacks the last grants can repeat a token within
+  the epoch, so a primary that can fail over needs a synchronous standby.
 - Waiting for a key is woken by `NOTIFY` and by the holder's expiry, with a
   bounded poll in case a notification is lost.
 

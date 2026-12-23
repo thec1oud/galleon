@@ -25,7 +25,8 @@ const live = `(expires_at IS NULL OR expires_at > now())`
 
 // put writes a key when its condition holds: $5 is 0 for none, 1 for
 // IfAbsent and 2 for IfRevision($6). It returns no revision when the
-// condition fails.
+// condition fails. A key that expired and wasn't swept yet is deleted first,
+// with a revision and an event of its own, as the sweeper would have.
 const put = `
 WITH cur AS (
 	SELECT revision FROM {kv} WHERE key = $1 AND ` + live + `
@@ -34,8 +35,13 @@ WITH cur AS (
 		WHEN 1 THEN NOT EXISTS (SELECT 1 FROM cur)
 		WHEN 2 THEN EXISTS (SELECT 1 FROM cur WHERE revision = $6)
 		ELSE true END
+), dead AS (
+	SELECT 1 FROM {kv} WHERE key = $1 AND NOT ` + live + `
 ), rev AS (
-	UPDATE {meta} SET kv_revision = kv_revision + 1 WHERE EXISTS (SELECT 1 FROM ok) RETURNING kv_revision AS r
+	UPDATE {meta} SET kv_revision = kv_revision + 1 + (SELECT count(*) FROM dead)
+	WHERE EXISTS (SELECT 1 FROM ok) RETURNING kv_revision AS r
+), buried AS (
+	INSERT INTO {history} (revision, key, value, deleted) SELECT r - 1, $1, NULL, true FROM rev, dead
 ), wrote AS (
 	INSERT INTO {kv} (key, value, revision, expires_at)
 	SELECT $1, $2, r, CASE WHEN $3::bigint > 0 THEN now() + $3::bigint * interval '1 microsecond' END FROM rev

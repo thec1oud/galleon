@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/thec1oud/galleon"
 	"github.com/thec1oud/galleon/coord"
 	coordpg "github.com/thec1oud/galleon/coord-pg"
 	"github.com/thec1oud/galleon/errs"
@@ -648,5 +649,181 @@ func TestPruneDropsOldWindowsAndMembers(t *testing.T) {
 	}
 	if counters != "live" || members != string(b.Membership().Self()) {
 		t.Fatalf("left counters %q and members %q", counters, members)
+	}
+}
+
+// Lost is closed by the time another node holds the key, whether the lease
+// was released or ran out.
+func TestLostIsClosedBeforeTheKeyIsTaken(t *testing.T) {
+	schema := store(t)
+	a, b := node(t, schema), node(t, schema)
+	for i := range 20 {
+		ttl := time.Minute
+		if i%2 == 0 {
+			ttl = 50 * time.Millisecond // not renewed
+		}
+		l, err := a.Locks().Acquire(ctx(t), "k", ttl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			go func() { _ = l.Release(context.Background()) }()
+		}
+		next, err := b.Locks().Acquire(ctx(t), "k", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-l.Lost():
+		default:
+			t.Fatalf("round %d: another node holds the key, and Lost is open", i)
+		}
+		if err := next.Release(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A malformed DSN fails boot without repeating any of it.
+func TestAMalformedDSNKeepsItsPassword(t *testing.T) {
+	const dsn = "host=db user=app password = s3cr3t port=x"
+	_, err := galleon.New(galleon.Coordination(coordpg.New()),
+		galleon.ConfigJSON(fmt.Appendf(nil, `{"coord_pg": {"dsn": %q}}`, dsn)))
+	if err == nil || !strings.Contains(err.Error(), "dsn can't be parsed") || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("New = %v", err)
+	}
+	err = coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: dsn})).Start(ctx(t))
+	if err == nil || strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("Start = %v", err)
+	}
+}
+
+// A key written again after it expired is seen deleted first, whether or
+// not the sweeper came by in between.
+func TestAnExpiredKeyWrittenAgainIsSeenDeleted(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	events, err := b.KV().Watch(ctx(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sharedPool(t).Exec(ctx(t), `INSERT INTO `+table(schema, "kv")+` VALUES ('k', 'old', 0, now())`); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := b.KV().Put(ctx(t), "k", []byte("new"), coord.IfAbsent())
+	if err != nil || rev != 2 {
+		t.Fatalf("Put = %d, %v, want revision 2, after the delete's", rev, err)
+	}
+	for i, want := range []coord.EventType{coord.EventDelete, coord.EventPut} {
+		select {
+		case ev := <-events:
+			if ev.Type != want || ev.Entry.Revision != uint64(i+1) {
+				t.Fatalf("event %d: %+v", i, ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("event %d is missing", i)
+		}
+	}
+}
+
+// A lease that can't be released keeps neither the others held nor the
+// node in membership.
+func TestStopReleasesWhatItCan(t *testing.T) {
+	schema := store(t)
+	a := node(t, schema)
+	b := coordpg.New(coordpg.UsePool(sharedPool(t)), coordpg.WithConfig(coordpg.Config{Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	const n = 6
+	for i := range n {
+		if _, ok, err := b.Locks().TryAcquire(ctx(t), fmt.Sprint("k", i), time.Hour); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	lockRow(t, schema, "k0")
+	c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := b.Stop(c); err == nil || !strings.Contains(err.Error(), `"k0"`) {
+		t.Fatalf("Stop = %v, want it to name the lease it couldn't release", err)
+	}
+	for i := 1; i < n; i++ {
+		if _, ok, err := a.Locks().TryAcquire(ctx(t), fmt.Sprint("k", i), time.Minute); err != nil || !ok {
+			t.Fatalf("k%d is still held: %v", i, err)
+		}
+	}
+	members, err := a.Membership().Members(ctx(t))
+	if err != nil || len(members) != 1 {
+		t.Fatalf("members after Stop: %v %v", members, err)
+	}
+}
+
+// A grant whose caller gave up while it waited in the database doesn't
+// keep the key.
+func TestACancelledGrantDoesNotKeepTheKey(t *testing.T) {
+	schema := store(t)
+	a, b := node(t, schema), node(t, schema)
+	l, _, err := a.Locks().TryAcquire(ctx(t), "k", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Release(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	unlock := lockRow(t, schema, "k")
+	c, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	time.AfterFunc(100*time.Millisecond, unlock) // as the caller gives up
+	l, ok, err := a.Locks().TryAcquire(c, "k", time.Hour)
+	if ok {
+		if err := l.Release(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if _, err := b.Locks().Acquire(ctx(t), "k", time.Minute); err != nil {
+		t.Fatalf("the key is still held: %v", err)
+	}
+}
+
+// A node listens again on all of its topics after its connection drops.
+func TestManyTopicsSurviveAReconnect(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	subs := make([]coord.Subscription, 450)
+	var wg sync.WaitGroup
+	for i := range subs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := b.PubSub().Subscribe(ctx(t), fmt.Sprint("t", i))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			subs[i] = s
+		}()
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	terminateListeners(t, schema)
+	for _, i := range []int{0, 220, 449} {
+		deadline := time.After(10 * time.Second)
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+	wait:
+		for {
+			select {
+			case <-subs[i].C():
+				break wait
+			case <-tick.C:
+				_ = b.PubSub().Publish(ctx(t), fmt.Sprint("t", i), nil)
+			case <-deadline:
+				t.Fatalf("topic %d receives nothing", i)
+			}
+		}
 	}
 }

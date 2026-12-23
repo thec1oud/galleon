@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/thec1oud/galleon/coord"
 	"github.com/thec1oud/galleon/errs"
@@ -338,6 +339,10 @@ func bindingKey(b op.Binding) string {
 	return fmt.Sprintf("%T", b)
 }
 
+// rateLimitTimeout is how long counting a call may take before the call goes
+// through uncounted, so a backend that hangs is an outage like any other.
+const rateLimitTimeout = time.Second
+
 // admit applies the operation's timeout and rate limit. The limit is kept per
 // caller IP, or per key when the operation sets one; a call with no key, such
 // as one made in process, isn't limited. A coordination error while counting
@@ -357,7 +362,9 @@ func (a *App) admit(next op.Invoker) op.Invoker {
 				key = rl.Key(call)
 			}
 			if key != "" {
-				n, err := a.backend.Counters().Add(ctx, "galleon/ratelimit/"+call.Desc.ID+"/"+key, 1, rl.Window)
+				cctx, cancel := context.WithTimeout(ctx, rateLimitTimeout)
+				n, err := a.backend.Counters().Add(cctx, "galleon/ratelimit/"+call.Desc.ID+"/"+key, 1, rl.Window)
+				cancel()
 				switch {
 				case err != nil:
 					a.log.WarnContext(ctx, "rate limit not checked: counting failed", "operation", call.Desc.ID, "error", err)

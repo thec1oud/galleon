@@ -35,14 +35,18 @@
 //
 // A holder measures its deadline from just before the call that granted or
 // last renewed its lease; the database's expiry is later, since it starts
-// when the statement runs. A lease that isn't renewed is released by its
-// holder shortly before that deadline (a tenth of its TTL, at most 100ms),
-// and Lost closes once the release returns, and never after the deadline.
-// So Lost closes before another node can take the key over by expiry, and
-// the key is free when Lost closes. That is rule 3's first guarantee, for
-// a holder whose process keeps running: one that is paused past its
-// deadline learns of it only when it resumes, and the lease's fencing token
-// is what stops it then.
+// when the statement runs. Lost closes when the lease is released, or
+// shortly before that deadline if it isn't renewed (a tenth of its TTL, at
+// most 100ms), and only then is the key freed. So Lost closes before
+// another node can take the key. That is rule 3's first guarantee, for a
+// holder whose process keeps running: one that is paused past its deadline
+// learns of it only when it resumes, and the lease's fencing token is what
+// stops it then.
+//
+// Tokens, and every other guarantee here, last as long as the database's
+// commits do. A failover to a standby that lacks the last of them can grant
+// a token twice in one epoch, or forget a grant, so give a primary that can
+// fail over a synchronous standby.
 //
 // # Pub/sub
 //
@@ -145,6 +149,11 @@ func (c *Config) Validate() error {
 	if len(c.Schema) > 63 {
 		problems = append(problems, errors.New("schema must be at most 63 bytes, PostgreSQL's limit for a name"))
 	}
+	if c.DSN != "" {
+		if _, err := c.pool(); err != nil {
+			problems = append(problems, err)
+		}
+	}
 	if c.Heartbeat < 10*time.Millisecond {
 		problems = append(problems, errors.New("heartbeat must be at least 10ms"))
 	}
@@ -158,6 +167,16 @@ func (c *Config) Validate() error {
 		problems = append(problems, fmt.Errorf("history must be at least %s", minHistory))
 	}
 	return errors.Join(problems...)
+}
+
+// pool parses the DSN. pgx masks a password in its message only on a
+// best-effort basis for malformed input, so none of it is repeated.
+func (c *Config) pool() (*pgxpool.Config, error) {
+	pc, err := pgxpool.ParseConfig(c.DSN)
+	if err != nil {
+		return nil, errors.New("dsn can't be parsed: check its syntax")
+	}
+	return pc, nil
 }
 
 const (
@@ -363,7 +382,11 @@ func (b *Backend) Start(ctx context.Context) (err error) {
 		if b.cfg.DSN == "" {
 			return errs.New(errs.FailedPrecondition, CodeNoDatabase, "the coordination backend has no database: give it a pool or a DSN")
 		}
-		pool, err := pgxpool.New(ctx, b.cfg.DSN)
+		pc, err := b.cfg.pool()
+		if err != nil {
+			return fmt.Errorf("coordpg: %w", err)
+		}
+		pool, err := pgxpool.NewWithConfig(ctx, pc)
 		if err != nil {
 			return errs.Wrap(err, errs.FailedPrecondition, CodeNoDatabase, "the coordination backend's DSN can't be used")
 		}
@@ -435,16 +458,20 @@ func (b *Backend) Stop(ctx context.Context) error {
 	b.mu.Unlock()
 	b.end()
 
-	var problems []error
-	for _, l := range held {
-		if err := l.Release(ctx); err != nil {
-			problems = append(problems, err)
-		}
+	// A lease that can't be released mustn't keep the others, or leaving
+	// membership, from their turn: releases run several at a time, and have
+	// half of the time there is.
+	rctx := ctx
+	if d, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithTimeout(ctx, time.Until(d)/2)
+		defer cancel()
 	}
+	problems := releaseAll(rctx, held)
 	b.stop()
 	b.lis.wait()
 	// The grants still on their way back, too, which are then released.
-	if err := within(ctx, b.loops.Wait); err != nil {
+	if err := within(rctx, b.loops.Wait); err != nil {
 		problems = append(problems, fmt.Errorf("coordpg: waiting for calls to end: %w", err))
 	}
 	// Only once the heartbeats have ended, or one could join again.
@@ -461,6 +488,31 @@ func (b *Backend) Stop(ctx context.Context) error {
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// releaseAll releases leases, several at a time.
+func releaseAll(ctx context.Context, leases []*lease) []error {
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		problems []error
+		slots    = make(chan struct{}, 8)
+	)
+	for _, l := range leases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if err := l.Release(ctx); err != nil {
+				mu.Lock()
+				problems = append(problems, fmt.Errorf("coordpg: releasing %q: %w", l.key, err))
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return problems
 }
 
 // within runs f, which goes on in the background if ctx ends first.
@@ -550,7 +602,7 @@ func transient(err error) bool {
 	case "08", "40", "53", "55", "57":
 		return true
 	}
-	return false
+	return pe.Code == "25006" // read-only: a standby, or a primary being demoted
 }
 
 // waitFor returns a channel closed at the next change of the lock key

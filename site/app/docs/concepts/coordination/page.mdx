@@ -47,7 +47,9 @@ Redis, NATS and etcd backends are not built yet. Every backend must pass the con
 | Counters | A row per key and window, on the database's clock | Every node agrees on when a window starts. |
 | Membership | A heartbeat row per node | A node that stops is dropped within `failure_detection`, which `Capabilities()` reports. |
 
-A lease's holder measures its deadline from just before the call that granted or renewed it. A lease that isn't renewed is released shortly before that deadline, and `Lost()` closes once the key is free, never after the deadline. A holder whose process is paused past its deadline can't see `Lost()` close in time, which is what fencing tokens are for ([0101](/docs/decisions/0101-leases-fenced-by-one-durable-epoch)).
+A lease's holder measures its deadline from just before the call that granted or renewed it. If the lease isn't renewed, `Lost()` closes shortly before that deadline, and the key is freed only after that, so another node can't take it while `Lost()` is open. A holder whose process is paused past its deadline can't see `Lost()` close in time, which is what fencing tokens are for ([0101](/docs/decisions/0101-leases-fenced-by-one-durable-epoch)).
+
+These guarantees last as long as the database's commits do. If the primary can fail over, give it a synchronous standby: one that lacks the last commits when it is promoted can grant a fencing token a second time.
 
 Pub/sub stays at-most-once on purpose ([0102](/docs/decisions/0102-pg-pubsub-is-at-most-once)). Anything that must not be lost goes through an outbox.
 
