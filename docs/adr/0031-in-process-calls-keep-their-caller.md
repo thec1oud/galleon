@@ -1,6 +1,6 @@
 # 0031. Run calls made in process as their caller, and never trust a caller from a network call's context
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

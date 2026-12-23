@@ -1,6 +1,6 @@
 # 0032. Verify bearer tokens only with an issuer's published asymmetric keys
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

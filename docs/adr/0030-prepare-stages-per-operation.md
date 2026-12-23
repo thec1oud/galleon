@@ -1,6 +1,6 @@
 # 0030. Prepare each module's pipeline stage once per operation, at boot
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

@@ -1,6 +1,6 @@
 # 0029. Cache authorization decisions per call only, and leave longer caching to the engine
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context

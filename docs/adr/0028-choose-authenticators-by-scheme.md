@@ -1,6 +1,6 @@
 # 0028. Choose each operation's authenticators by scheme, and stop at invalid credentials
 
-Status: Proposed
+Status: Accepted
 Date: 2026-10-22
 
 ## Context
