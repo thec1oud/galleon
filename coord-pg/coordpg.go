@@ -81,6 +81,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/thec1oud/galleon"
@@ -102,7 +103,7 @@ type Config struct {
 	// doesn't exist. Every node of a cluster must name the same one; two
 	// apps on one database keep apart by naming different ones.
 	Schema string `json:"schema"`
-	// Heartbeat is how often a node renews its membership.
+	// Heartbeat is how often a node renews its membership: at least 10ms.
 	Heartbeat time.Duration `json:"heartbeat"`
 	// FailureDetection is how long after its last heartbeat a node that
 	// stopped is still listed as a member. It is the bound Capabilities
@@ -112,7 +113,7 @@ type Config struct {
 	// how long leadership outlives a leader that died.
 	LeaderTTL time.Duration `json:"leader_ttl"`
 	// History is how long key-value changes are kept for watchers to catch
-	// up on.
+	// up on: at least 30s, so one that is keeping up never falls behind it.
 	History time.Duration `json:"history"`
 }
 
@@ -122,6 +123,10 @@ const (
 	defaultFailureDetection = 5 * time.Second
 	defaultLeaderTTL        = 10 * time.Second
 	defaultHistory          = 10 * time.Minute
+
+	// minHistory is well over the time an idle watcher takes to move past
+	// changes that aren't its own: maxWait, and then watchReadTimeout.
+	minHistory = 30 * time.Second
 )
 
 // Default sets every key but DSN.
@@ -140,8 +145,8 @@ func (c *Config) Validate() error {
 	if len(c.Schema) > 63 {
 		problems = append(problems, errors.New("schema must be at most 63 bytes, PostgreSQL's limit for a name"))
 	}
-	if c.Heartbeat <= 0 {
-		problems = append(problems, errors.New("heartbeat must be positive"))
+	if c.Heartbeat < 10*time.Millisecond {
+		problems = append(problems, errors.New("heartbeat must be at least 10ms"))
 	}
 	if c.FailureDetection < 2*c.Heartbeat {
 		problems = append(problems, fmt.Errorf("failure_detection (%s) must be at least twice heartbeat (%s)", c.FailureDetection, c.Heartbeat))
@@ -149,8 +154,8 @@ func (c *Config) Validate() error {
 	if c.LeaderTTL < 30*time.Millisecond {
 		problems = append(problems, errors.New("leader_ttl must be at least 30ms"))
 	}
-	if c.History < time.Second {
-		problems = append(problems, errors.New("history must be at least 1s"))
+	if c.History < minHistory {
+		problems = append(problems, fmt.Errorf("history must be at least %s", minHistory))
 	}
 	return errors.Join(problems...)
 }
@@ -213,7 +218,7 @@ type Backend struct {
 	subs    map[string]map[*subscription]struct{}
 	watches map[*watcher]struct{}
 	stop    context.CancelFunc // ends the background loops
-	loops   sync.WaitGroup     // added to under mu, and not once closed
+	loops   sync.WaitGroup     // the loops, and the calls Stop waits for; see begin
 	sweep   chan struct{}      // asks the sweeper to run now
 }
 
@@ -438,7 +443,10 @@ func (b *Backend) Stop(ctx context.Context) error {
 	}
 	b.stop()
 	b.lis.wait()
-	b.loops.Wait()
+	// The grants still on their way back, too, which are then released.
+	if err := within(ctx, b.loops.Wait); err != nil {
+		problems = append(problems, fmt.Errorf("coordpg: waiting for calls to end: %w", err))
+	}
 	// Only once the heartbeats have ended, or one could join again.
 	if err := b.leave(ctx); err != nil {
 		problems = append(problems, classify(ctx, err))
@@ -448,18 +456,39 @@ func (b *Backend) Stop(ctx context.Context) error {
 	}
 	if b.ownPool {
 		// Close waits for the calls still using a connection.
-		closed := make(chan struct{})
-		go func() {
-			defer close(closed)
-			b.pool.Close()
-		}()
-		select {
-		case <-closed:
-		case <-ctx.Done():
-			problems = append(problems, fmt.Errorf("coordpg: closing the pool: %w", ctx.Err()))
+		if err := within(ctx, b.pool.Close); err != nil {
+			problems = append(problems, fmt.Errorf("coordpg: closing the pool: %w", err))
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// within runs f, which goes on in the background if ctx ends first.
+func within(ctx context.Context, f func()) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// begin has Stop wait for the caller, who calls loops.Done when done. It
+// reports false, and the caller must not go on, unless the backend is
+// running.
+func (b *Backend) begin() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state != stateStarted {
+		return false
+	}
+	b.loops.Add(1)
+	return true
 }
 
 // Close is Stop without a deadline.
@@ -507,6 +536,21 @@ func classify(ctx context.Context, err error) error {
 		return err
 	}
 	return errs.Wrap(err, errs.Unavailable, CodeUnavailable, "the coordination database failed", errs.RetryInfo{})
+}
+
+// transient reports whether a statement that failed with err may succeed if
+// tried again: the connection failed, or the server is overloaded, shutting
+// down or starting, or broke a tie between transactions.
+func transient(err error) bool {
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) {
+		return true
+	}
+	switch pe.Code[:min(2, len(pe.Code))] {
+	case "08", "40", "53", "55", "57":
+		return true
+	}
+	return false
 }
 
 // waitFor returns a channel closed at the next change of the lock key

@@ -4,8 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/thec1oud/galleon/coord"
 )
 
@@ -93,6 +91,7 @@ func (b *Backend) heartbeats(ctx context.Context) {
 const (
 	sweepEvery = time.Second
 	pruneEvery = 30 * time.Second
+	pruneBatch = 10000
 )
 
 // sweeper deletes expired keys, with their delete events, and prunes old
@@ -114,8 +113,9 @@ func (b *Backend) sweeper(ctx context.Context) {
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		next, err := b.expireKeys(sctx)
 		if err == nil && time.Since(pruned) >= pruneEvery {
-			err = b.prune(sctx)
-			pruned = time.Now()
+			if err = b.prune(sctx); err == nil {
+				pruned = time.Now()
+			}
 		}
 		cancel()
 		if err != nil && ctx.Err() == nil {
@@ -133,12 +133,39 @@ func (b *Backend) sweeper(ctx context.Context) {
 // minute ago. History goes in the order of its revisions, up to the first
 // that is young enough, whatever the database's clock did between them: a
 // watcher takes the oldest one left to mean that every later one is there.
+//
+// It deletes in batches, so one that is cut short keeps what it did, and
+// the next goes on from there.
 func (b *Backend) prune(ctx context.Context) error {
-	batch := &pgx.Batch{}
-	batch.Queue(b.q.sql(`
-WITH kept AS (SELECT min(revision) AS r FROM {history} WHERE at >= now() - $1::bigint * interval '1 microsecond')
-DELETE FROM {history} USING kept WHERE kept.r IS NULL OR revision < kept.r`), micros(b.cfg.History))
-	batch.Queue(b.q.sql(`DELETE FROM {counters} WHERE window_start + window_us < (extract(epoch FROM now()) * 1000000)::bigint - 60000000`))
-	batch.Queue(b.q.sql(`DELETE FROM {members} WHERE expires_at < now() - interval '1 minute'`))
-	return b.pool.SendBatch(ctx, batch).Close()
+	const old = `window_start + window_us < (extract(epoch FROM now()) * 1000000)::bigint - 60000000`
+	for _, d := range []struct {
+		sql  string
+		args []any
+	}{
+		{`
+DELETE FROM {history} WHERE revision IN (
+	SELECT revision FROM {history} WHERE revision < coalesce(
+		(SELECT min(revision) FROM {history} WHERE at >= now() - $2::bigint * interval '1 microsecond'),
+		(SELECT max(revision) + 1 FROM {history}))
+	ORDER BY revision LIMIT $1)`, []any{pruneBatch, micros(b.cfg.History)}},
+		// The outer condition holds again for a row counted in a new window
+		// meanwhile.
+		{`
+DELETE FROM {counters} WHERE ` + old + ` AND (key, window_us) IN (
+	SELECT key, window_us FROM {counters} WHERE ` + old + ` LIMIT $1)`, []any{pruneBatch}},
+		{`
+DELETE FROM {members} WHERE expires_at < now() - interval '1 minute' AND node IN (
+	SELECT node FROM {members} WHERE expires_at < now() - interval '1 minute' LIMIT $1)`, []any{pruneBatch}},
+	} {
+		for {
+			tag, err := b.pool.Exec(ctx, b.q.sql(d.sql), d.args...)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() < pruneBatch {
+				break
+			}
+		}
+	}
+	return nil
 }

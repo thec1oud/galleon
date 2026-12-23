@@ -317,16 +317,21 @@ func TestInstallInASchemaMadeBeforehand(t *testing.T) {
 	node(t, schema, coordpg.UsePool(limited))
 }
 
-// proxy forwards connections to the test database until it is cut: then it
-// keeps them open and forwards nothing, as a network that drops packets
-// does, while new connections work.
+// proxy forwards connections to the test database, each chunk after delay.
+// Those it drops stay open and forward nothing, as over a network that
+// loses packets, while new ones work. While it is down, it closes every
+// connection.
 type proxy struct {
-	dsn string
-	mu  sync.Mutex
-	cut chan struct{}
+	dsn   string
+	delay time.Duration
+
+	mu    sync.Mutex
+	cut   chan struct{}
+	down  bool
+	conns []net.Conn
 }
 
-func newProxy(t *testing.T) *proxy {
+func newProxy(t *testing.T, delay time.Duration) *proxy {
 	t.Helper()
 	u, err := url.Parse(testkit.PackageDSN(t))
 	if err != nil {
@@ -339,7 +344,7 @@ func newProxy(t *testing.T) *proxy {
 	}
 	t.Cleanup(func() { ln.Close() })
 	u.Host = ln.Addr().String()
-	p := &proxy{dsn: u.String(), cut: make(chan struct{})}
+	p := &proxy{dsn: u.String(), delay: delay, cut: make(chan struct{})}
 	pipe := func(dst, src net.Conn, cut chan struct{}) {
 		defer dst.Close()
 		buf := make([]byte, 32<<10)
@@ -354,6 +359,7 @@ func newProxy(t *testing.T) *proxy {
 			if err != nil {
 				return
 			}
+			time.Sleep(p.delay)
 			if _, err := dst.Write(buf[:n]); err != nil {
 				return
 			}
@@ -371,8 +377,14 @@ func newProxy(t *testing.T) *proxy {
 				continue
 			}
 			p.mu.Lock()
-			cut := p.cut
+			cut, down := p.cut, p.down
+			p.conns = append(p.conns, c, s)
 			p.mu.Unlock()
+			if down {
+				c.Close()
+				s.Close()
+				continue
+			}
 			go pipe(s, c, cut)
 			go pipe(c, s, cut)
 		}
@@ -388,11 +400,22 @@ func (p *proxy) drop() {
 	p.cut = make(chan struct{})
 }
 
+// setDown closes every connection and refuses new ones, or takes them again.
+func (p *proxy) setDown(down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down = down
+	for _, c := range p.conns {
+		c.Close()
+	}
+	p.conns = nil
+}
+
 // A listening connection whose other end vanished gives its reader no
 // error: the listener finds out by itself, and connects again.
 func TestTheListenerNoticesASilentConnection(t *testing.T) {
 	schema := store(t)
-	p := newProxy(t)
+	p := newProxy(t, 0)
 	a := node(t, schema)
 	b := coordpg.New(coordpg.WithListenCheck(200*time.Millisecond),
 		coordpg.WithConfig(coordpg.Config{DSN: p.dsn, Schema: schema}))
@@ -426,7 +449,7 @@ func TestTheListenerNoticesASilentConnection(t *testing.T) {
 
 // Stop on a database that no longer answers returns when its context ends.
 func TestStopHonoursItsContextWhenTheDatabaseIsGone(t *testing.T) {
-	p := newProxy(t)
+	p := newProxy(t, 0)
 	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: p.dsn, Schema: store(t)}))
 	if err := b.Start(ctx(t)); err != nil {
 		t.Fatal(err)
@@ -443,5 +466,187 @@ func TestStopHonoursItsContextWhenTheDatabaseIsGone(t *testing.T) {
 	err := b.Stop(c)
 	if err == nil || time.Since(start) > 5*time.Second {
 		t.Fatalf("Stop took %s, and returned %v", time.Since(start), err)
+	}
+}
+
+// A waiting Acquire outlasts an outage of the database.
+func TestAcquireWaitsThroughAnOutage(t *testing.T) {
+	schema := store(t)
+	p := newProxy(t, 0)
+	holder := node(t, schema)
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: p.dsn, Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	held, ok, err := holder.Locks().TryAcquire(ctx(t), "k", time.Minute)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	got := make(chan error, 1)
+	waitCtx := ctx(t)
+	go func() {
+		_, err := b.Locks().Acquire(waitCtx, "k", time.Minute)
+		got <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	p.setDown(true)
+	// Longer than maxWait, so the waiter asks during the outage.
+	select {
+	case err := <-got:
+		t.Fatalf("Acquire during the outage = %v", err)
+	case <-time.After(6 * time.Second):
+	}
+	if err := held.Release(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	p.setDown(false)
+	if err := <-got; err != nil {
+		t.Fatalf("Acquire after the outage = %v", err)
+	}
+}
+
+// Acquire doesn't return a lease whose TTL is shorter than the way back,
+// nor hammer the database for one.
+func TestAcquireOnASlowNetworkNeverReturnsAnExpiredLease(t *testing.T) {
+	schema := store(t)
+	p := newProxy(t, 30*time.Millisecond)
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: p.dsn, Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	c, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if l, err := b.Locks().Acquire(c, "k", 20*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire = %v, %v", l, err)
+	}
+	var token int
+	if err := sharedPool(t).QueryRow(ctx(t), `SELECT token FROM `+table(schema, "leases")).Scan(&token); err != nil {
+		t.Fatal(err)
+	}
+	if token > 3 {
+		t.Fatalf("asked %d times in 1.5s", token)
+	}
+}
+
+// A Release that fails still frees the key, in the background, and doesn't
+// report success before it has.
+func TestAFailedReleaseStillFreesTheKey(t *testing.T) {
+	schema := store(t)
+	a, b := node(t, schema), node(t, schema)
+	l, ok, err := a.Locks().TryAcquire(ctx(t), "k", time.Hour)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	unlock := lockRow(t, schema, "k")
+	for range 2 {
+		c, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		err := l.Release(c)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Release while the row is locked = %v", err)
+		}
+	}
+	unlock()
+	c, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if _, err := b.Locks().Acquire(c, "k", time.Second); err != nil {
+		t.Fatalf("the key wasn't freed: %v", err)
+	}
+	if err := l.Release(ctx(t)); err != nil {
+		t.Fatalf("Release of a freed lease = %v", err)
+	}
+}
+
+// A lock granted while the backend stops is given back before its pool
+// closes.
+func TestAGrantDuringStopIsGivenBack(t *testing.T) {
+	schema := store(t)
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: testkit.PackageDSN(t), Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	l, ok, err := b.Locks().TryAcquire(ctx(t), "k", time.Hour)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := l.Release(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	unlock := lockRow(t, schema, "k")
+	granting, stopped := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, _, err := b.Locks().TryAcquire(context.Background(), "k", time.Hour)
+		granting <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // for the grant to wait on the row
+	go func() { stopped <- b.Close() }()
+	time.Sleep(100 * time.Millisecond)
+	unlock()
+	if err := <-granting; !errors.Is(err, coord.ErrClosed) {
+		t.Fatalf("TryAcquire during Stop = %v", err)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := node(t, schema).Locks().TryAcquire(ctx(t), "k", time.Second); err != nil || !ok {
+		t.Fatalf("the key is still held after Stop: %v %v", ok, err)
+	}
+}
+
+// More expired keys than one batch are all deleted, with an event each.
+func TestManyKeysExpireTogether(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	events, err := b.KV().Watch(ctx(t), "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 2500
+	if _, err := sharedPool(t).Exec(ctx(t), `INSERT INTO `+table(schema, "kv")+` (key, value, revision, expires_at)
+		SELECT 'k' || i, '', 0, now() FROM generate_series(1, $1::int) i`, n); err != nil {
+		t.Fatal(err)
+	}
+	last := uint64(0)
+	timeout := time.After(15 * time.Second)
+	for i := range n {
+		select {
+		case ev := <-events:
+			if ev.Type != coord.EventDelete || ev.Entry.Revision != last+1 {
+				t.Fatalf("event %d: %+v after revision %d", i, ev, last)
+			}
+			last = ev.Entry.Revision
+		case <-timeout:
+			t.Fatalf("%d of %d keys expired", i, n)
+		}
+	}
+}
+
+func TestPruneDropsOldWindowsAndMembers(t *testing.T) {
+	schema := store(t)
+	b := node(t, schema)
+	if _, err := b.Counters().Add(ctx(t), "live", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	p := sharedPool(t)
+	for _, q := range []string{
+		`INSERT INTO ` + table(schema, "counters") + ` VALUES ('old', 1000000, 0, 1)`,
+		`INSERT INTO ` + table(schema, "members") + ` VALUES ('gone', '{}', now() - interval '1 hour')`,
+	} {
+		if _, err := p.Exec(ctx(t), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Prune(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	var counters, members string
+	if err := p.QueryRow(ctx(t), `SELECT (SELECT string_agg(key, ',') FROM `+table(schema, "counters")+`), (SELECT string_agg(node, ',') FROM `+table(schema, "members")+`)`).
+		Scan(&counters, &members); err != nil {
+		t.Fatal(err)
+	}
+	if counters != "live" || members != string(b.Membership().Self()) {
+		t.Fatalf("left counters %q and members %q", counters, members)
 	}
 }

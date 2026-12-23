@@ -66,11 +66,17 @@ WITH cur AS (
 )
 SELECT EXISTS (SELECT 1 FROM cur), (SELECT count(*) FROM gone), (SELECT count(*) FROM told)`
 
-// expire deletes the keys whose expiry has passed, each with a revision of
-// its own, and returns how many there were.
+// expireBatch is how many expired keys are deleted at a time, so that
+// writers don't wait long for the revision lock, and a sweep that is cut
+// short keeps what it did.
+const expireBatch = 1000
+
+// expire deletes up to $2 keys whose expiry has passed, each with a revision
+// of its own, and returns how many there were.
 const expire = `
 WITH gone AS (
-	DELETE FROM {kv} WHERE expires_at <= now() RETURNING key
+	DELETE FROM {kv} WHERE key IN (SELECT key FROM {kv} WHERE expires_at <= now() ORDER BY expires_at LIMIT $2)
+	RETURNING key
 ), numbered AS (
 	SELECT key, row_number() OVER (ORDER BY key) AS i FROM gone
 ), base AS (
@@ -207,14 +213,16 @@ SELECT EXISTS (SELECT 1 FROM {kv} WHERE expires_at <= now()),
 	if err != nil {
 		return -1, err
 	}
-	if due {
-		// Only take the revision lock when there is something to delete.
+	// Only take the revision lock when there is something to delete.
+	for due {
+		var n int64
 		batch := &pgx.Batch{}
 		batch.Queue(b.q.sql(lockRevision))
-		batch.Queue(b.q.sql(expire), b.events)
+		batch.Queue(b.q.sql(expire), b.events, expireBatch).QueryRow(func(row pgx.Row) error { return row.Scan(&n) })
 		if err := b.pool.SendBatch(ctx, batch).Close(); err != nil {
 			return -1, err
 		}
+		due = n == expireBatch
 	}
 	if next == nil {
 		return -1, nil
@@ -223,7 +231,7 @@ SELECT EXISTS (SELECT 1 FROM {kv} WHERE expires_at <= now()),
 }
 
 // watchBatch is how many changes a watcher reads at a time.
-const watchBatch = 500
+const watchBatch = 100
 
 // watchReadTimeout bounds one read of the history, so a connection that
 // vanished is given up for another.
@@ -290,7 +298,7 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 		defer cancel()
 		defer unhook()
 		for {
-			events, next, gap, err := w.read(ctx, cursor)
+			events, next, more, gap, err := w.read(ctx, cursor)
 			switch {
 			case err != nil && ctx.Err() != nil:
 				return
@@ -309,7 +317,7 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 				}
 				if next > cursor {
 					cursor = next
-					if len(events) == watchBatch {
+					if more {
 						continue
 					}
 				}
@@ -332,11 +340,13 @@ func (k kv) Watch(ctx context.Context, prefix string) (<-chan coord.Event, error
 	return out, nil
 }
 
-// read returns the changes of the watcher's keys after cursor, and the
-// revision it has read up to. gap reports that history after cursor has
+// read returns the changes of the watcher's keys after cursor, the revision
+// it has read up to, and whether more may follow. A read that fails or runs
+// out of time part way returns what it has, so that large values can't keep
+// a watcher from moving on. gap reports that history after cursor has
 // been pruned, so changes were missed. Every revision has a row of
 // history until it is pruned, so the oldest row tells.
-func (w *watcher) read(ctx context.Context, cursor int64) (events []coord.Event, next int64, gap bool, err error) {
+func (w *watcher) read(ctx context.Context, cursor int64) (events []coord.Event, next int64, more, gap bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, watchReadTimeout)
 	defer cancel()
 	rows, err := w.b.pool.Query(ctx, w.b.q.sql(`
@@ -349,7 +359,7 @@ FROM top CROSS JOIN low LEFT JOIN LATERAL (
 	ORDER BY revision LIMIT $3
 ) c ON true`), cursor, w.prefix, watchBatch)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 	defer rows.Close()
 	next = cursor
@@ -360,10 +370,10 @@ FROM top CROSS JOIN low LEFT JOIN LATERAL (
 		var value []byte
 		var deleted *bool
 		if err := rows.Scan(&top, &low, &rev, &key, &value, &deleted); err != nil {
-			return nil, 0, false, err
+			return nil, 0, false, false, err
 		}
 		if top > cursor && (low == nil || *low > cursor+1) {
-			return nil, 0, true, nil
+			return nil, 0, false, true, nil
 		}
 		next = top
 		if rev == nil {
@@ -375,14 +385,15 @@ FROM top CROSS JOIN low LEFT JOIN LATERAL (
 		}
 		events = append(events, ev)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, false, err
+	err = rows.Err()
+	if err != nil && len(events) == 0 {
+		return nil, 0, false, false, err
 	}
-	if len(events) == watchBatch {
-		// More may follow: read on from the last one returned.
-		next = int64(events[len(events)-1].Entry.Revision)
+	if err != nil || len(events) == watchBatch {
+		// Read on from the last one returned.
+		return events, int64(events[len(events)-1].Entry.Revision), true, false, nil
 	}
-	return events, next, false, nil
+	return events, next, false, false, nil
 }
 
 // ---- counters ----

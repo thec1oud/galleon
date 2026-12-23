@@ -155,8 +155,8 @@ type App struct {
 	node     Node
 	backend  coord.Backend
 	settings settings
-	// backendStarted is set once a backend that is a Starter has started,
-	// so it is stopped exactly once.
+	// backendStarted is set once the backend has started, or had nothing to
+	// start, so it is stopped exactly once, and not if its start failed.
 	backendStarted bool
 
 	providers     map[reflectType]*provider
@@ -453,8 +453,8 @@ func (a *App) Start(ctx context.Context) error {
 		if err != nil {
 			return fail(fmt.Errorf("starting coordination backend %q: %w", a.backend.Capabilities().Name, err))
 		}
-		a.backendStarted = true
 	}
+	a.backendStarted = true
 	for _, p := range a.buildOrder {
 		if err := a.build(p); err != nil {
 			return fail(err)
