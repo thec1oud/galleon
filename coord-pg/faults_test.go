@@ -985,3 +985,102 @@ func TestACounterSurvivesTheClockBeingSetBack(t *testing.T) {
 	add(1)
 	add(2)
 }
+
+// A flood on one counter takes few connections and few statements: every
+// call gets a total of its own, promptly, and leases are still renewed.
+func TestAFloodOnOneCounter(t *testing.T) {
+	schema := store(t)
+	b := coordpg.New(coordpg.WithConfig(coordpg.Config{DSN: testkit.PackageDSN(t), Schema: schema}))
+	if err := b.Start(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	l, _, err := b.Locks().TryAcquire(ctx(t), "lease", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Counters().Add(ctx(t), "k", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := sharedPool(t).Begin(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx(t), `SELECT 1 FROM `+table(schema, "counters")+` FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	const calls = 2000
+	totals := make(chan int64, calls)
+	callCtx := ctx(t)
+	for range calls {
+		go func() {
+			n, err := b.Counters().Add(callCtx, "k", 1, time.Hour)
+			if err != nil {
+				t.Error(err)
+			}
+			totals <- n
+		}()
+	}
+	time.Sleep(300 * time.Millisecond) // for the calls to pile up
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := l.Renew(rctx); err != nil {
+		t.Fatalf("Renew during the flood = %v", err)
+	}
+	if err := tx.Rollback(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[int64]bool{}
+	for range calls {
+		seen[<-totals] = true
+	}
+	for n := int64(2); n <= calls+1; n++ {
+		if !seen[n] {
+			t.Fatalf("no call was the %dth", n)
+		}
+	}
+}
+
+// A store created again, or put back to an earlier state, closes its
+// watchers, also when it has since moved past what they had read.
+func TestAWatcherOfAStoreThatWasReplacedIsClosed(t *testing.T) {
+	for name, replace := range map[string]func(t *testing.T, schema string){
+		"created again": func(t *testing.T, schema string) {
+			if _, err := sharedPool(t).Exec(ctx(t), `UPDATE `+table(schema, "meta")+` SET epoch = 'another', kv_revision = 5`); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"put back": func(t *testing.T, schema string) {
+			if _, err := sharedPool(t).Exec(ctx(t), `UPDATE `+table(schema, "kv_history")+` SET at = at + interval '1 second' WHERE revision = 3`); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			schema := store(t)
+			b := node(t, schema)
+			for i := range 3 {
+				if _, err := b.KV().Put(ctx(t), fmt.Sprint("k", i), nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			events, err := b.KV().Watch(ctx(t), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			replace(t, schema)
+			if _, err := b.KV().Put(ctx(t), "new", nil); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case ev, ok := <-events:
+				if ok {
+					t.Fatalf("event %+v", ev)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the watch stayed open")
+			}
+		})
+	}
+}

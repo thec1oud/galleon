@@ -66,6 +66,10 @@ func (p pubsub) Publish(ctx context.Context, topic string, data []byte) error {
 		return errs.New(errs.InvalidArgument, CodeMessageTooLarge,
 			fmt.Sprintf("a message on topic %q is %d bytes encoded, over the %d a NOTIFY payload takes", topic, len(payload), maxPayload))
 	}
+	if err := p.b.slot(ctx, p.b.counts); err != nil {
+		return err
+	}
+	defer func() { <-p.b.counts }()
 	if _, err := p.b.pool.Exec(ctx, `SELECT pg_notify($1, $2)`, channelName(p.b.cfg.Schema, "p", topic), payload); err != nil {
 		return p.b.fail(ctx, err)
 	}
