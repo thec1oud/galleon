@@ -185,11 +185,13 @@ func notes(dsn string, files fs.FS, args ...string) (string, int) {
 }
 ```
 
-`migrate apply` holds the coordination lock, as an apply at boot does. With today's only backend, `coord/local`, that lock holds within one process, so nothing excludes two processes, and `migrate apply` logs a warning saying so. Run one apply at a time: never the release step while a node applies at boot, and never two release steps at once. Make your pipeline run one deploy at a time, and wait for a cancelled job to stop before you retry it. An overlap can record an interrupted `CREATE INDEX CONCURRENTLY` as applied while its index is invalid. With a cluster backend, which isn't built yet, applies exclude each other.
+`migrate apply` holds the coordination lock, as an apply at boot does. With a cluster backend, such as `coordpg`, applies exclude each other: one runs, and the others wait for it, then find nothing pending. Its leases carry one epoch for the life of its store, so `pg/sqlmigrate`'s fence compares the tokens of every node and every restart.
+
+With `coord/local`, that lock holds within one process, so nothing excludes two processes, and `migrate apply` logs a warning saying so. Run one apply at a time: never the release step while a node applies at boot, and never two release steps at once. Make your pipeline run one deploy at a time, and wait for a cancelled job to stop before you retry it. An overlap can record an interrupted `CREATE INDEX CONCURRENTLY` as applied while its index is invalid.
 
 ### Or apply at boot
 
-A deploy without a release step can set `NOTES_MIGRATE_MODE=apply` instead, with the approval pinned the same way: the app applies at boot, under the lock, and fails to start if the plan isn't the approved one. With `coord/local` the app runs as one process (`galleon.Deploy(galleon.SingleNode)`), and that process applies; with a cluster backend every node can boot this way, and one applies while the others wait for it. A migrator with nothing pending has no plan to check.
+A deploy without a release step can set `NOTES_MIGRATE_MODE=apply` instead, with the approval pinned the same way: the app applies at boot, under the lock, and fails to start if the plan isn't the approved one. With `coord/local` the app runs as one process (`galleon.Deploy(galleon.SingleNode)`), and that process applies; with a cluster backend, such as `coordpg`, every node can boot this way, and one applies while the others wait for it. A migrator with nothing pending has no plan to check.
 
 ## Ship a destructive change
 

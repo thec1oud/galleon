@@ -384,3 +384,164 @@ func TestRegistryFatalStopsTheApp(t *testing.T) {
 		t.Fatalf("Run must return the fatal error, got %v", err)
 	}
 }
+
+// managedBackend is a coordination backend that owns resources: a module
+// with its own config section, started and stopped by the app.
+type managedBackend struct {
+	*local.Backend
+	log     *[]string
+	setting *struct{ Value string }
+}
+
+func (b *managedBackend) Name() string { return "managed_coord" }
+func (b *managedBackend) Register(r *galleon.Registry) error {
+	b.setting = galleon.Config[struct{ Value string }](r, "managed_coord")
+	return nil
+}
+func (b *managedBackend) Start(context.Context) error {
+	*b.log = append(*b.log, "start backend "+b.setting.Value)
+	return nil
+}
+func (b *managedBackend) Stop(context.Context) error {
+	*b.log = append(*b.log, "stop backend")
+	return nil
+}
+
+func TestABackendOwnsItsLifecycleThroughTheApp(t *testing.T) {
+	var log []string
+	b := &managedBackend{Backend: local.New(), log: &log}
+	mod := galleon.ModuleFunc("orders", func(r *galleon.Registry) error {
+		galleon.Provide[*Repo](r, func() *Repo { return &Repo{log: &log} })
+		return nil
+	})
+	app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0),
+		galleon.ConfigJSON([]byte(`{"managed_coord": {"Value": "configured"}}`)), galleon.Modules(mod))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"start backend configured", "start repo", "stop repo", "stop backend"}
+	if strings.Join(log, ",") != strings.Join(want, ",") {
+		t.Fatalf("lifecycle = %v, want %v", log, want)
+	}
+
+	_, err = galleon.New(quiet(), galleon.Coordination(b), galleon.Modules(b))
+	if err == nil || !strings.Contains(err.Error(), "leave it out of galleon.Modules") {
+		t.Fatalf("installing the backend as a module too = %v", err)
+	}
+}
+
+func TestABackendThatFailsToStartFailsStart(t *testing.T) {
+	var log []string
+	b := &failingBackend{managedBackend{Backend: local.New(), log: &log}}
+	app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), `starting coordination backend "local": unreachable`) {
+		t.Fatalf("Start = %v", err)
+	}
+	if len(log) != 0 {
+		t.Fatalf("a backend that didn't start was stopped: %v", log)
+	}
+}
+
+// A backend that connects in its constructor has only something to stop.
+func TestABackendWithOnlyAStopIsStopped(t *testing.T) {
+	b := &stoppingBackend{Backend: local.New()}
+	app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b.stops != 1 {
+		t.Fatalf("stopped %d times, want once", b.stops)
+	}
+
+	// It connected when it was made, so it is stopped without a start, too.
+	b = &stoppingBackend{Backend: local.New()}
+	app, err = galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Shutdown(context.Background()); err != nil || b.stops != 1 {
+		t.Fatalf("Shutdown before Start = %v, and stopped it %d times", err, b.stops)
+	}
+	b = &stoppingBackend{Backend: local.New()}
+	broken := galleon.ModuleFunc("broken", func(*galleon.Registry) error { return errors.New("broken") })
+	if _, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Modules(broken)); err == nil || b.stops != 1 {
+		t.Fatalf("New = %v, and stopped it %d times", err, b.stops)
+	}
+}
+
+// The backend stops last, and has time to even when those before it used up
+// the shutdown's.
+func TestTheBackendHasTimeToStop(t *testing.T) {
+	b := &stoppingBackend{Backend: local.New()}
+	mod := galleon.ModuleFunc("slow", func(r *galleon.Registry) error {
+		r.OnStop(func(ctx context.Context) error { <-ctx.Done(); return nil })
+		return nil
+	})
+	app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0), galleon.Modules(mod))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := app.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b.stops != 1 || b.ctxErr != nil {
+		t.Fatalf("stopped %d times, with a context that had ended: %v", b.stops, b.ctxErr)
+	}
+
+	// So it has when the shutdown begins with the context that ended the app.
+	for _, start := range []bool{true, false} {
+		b := &stoppingBackend{Backend: local.New()}
+		app, err := galleon.New(quiet(), galleon.Coordination(b), galleon.Deploy(galleon.SingleNode), galleon.DrainGrace(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if start {
+			if err := app.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = app.Shutdown(ended)
+		if b.stops != 1 || b.ctxErr != nil {
+			t.Fatalf("started %v: stopped %d times, with a context that had ended: %v", start, b.stops, b.ctxErr)
+		}
+	}
+}
+
+type stoppingBackend struct {
+	*local.Backend
+	stops  int
+	ctxErr error // of the context it was last stopped with
+}
+
+func (b *stoppingBackend) Stop(ctx context.Context) error {
+	b.stops++
+	b.ctxErr = ctx.Err()
+	return nil
+}
+
+type failingBackend struct{ managedBackend }
+
+func (b *failingBackend) Start(context.Context) error { return errors.New("unreachable") }

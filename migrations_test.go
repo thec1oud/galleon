@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/thec1oud/galleon"
+	"github.com/thec1oud/galleon/coord"
 	"github.com/thec1oud/galleon/coord/local"
 	"github.com/thec1oud/galleon/migrate"
 )
@@ -660,5 +662,175 @@ func TestWithMigrationsStopsWhatStartedWhenAProviderFails(t *testing.T) {
 	}
 	if got := strings.Join(life, ","); got != "start db,stop db" {
 		t.Errorf("lifecycle %q", got)
+	}
+}
+
+// Only an apply takes the lock, so only an apply starts the backend.
+func TestWithMigrationsStartsTheBackendToApply(t *testing.T) {
+	run := func(t *testing.T, needs string, fn func(context.Context, *galleon.Migrations) error) []string {
+		t.Helper()
+		var mu sync.Mutex
+		var applied, life []string
+		s := newStub("schema", &applied, &mu)
+		b := &managedBackend{Backend: local.New(), log: &life}
+		mod := migratorModule("m", func(r *galleon.Registry) {
+			galleon.Provide[*dbHandle](r, func() *dbHandle { return &dbHandle{&lifecycle{"db", &life}} })
+			switch needs {
+			case "seam":
+				galleon.Migrator(r, "schema", func(*dbHandle, coord.Backend) migrate.Migrator { return s })
+			case "own type":
+				galleon.Supply[*managedBackend](r, b)
+				galleon.Migrator(r, "schema", func(*dbHandle, *managedBackend) migrate.Migrator { return s })
+			default:
+				galleon.Migrator(r, "schema", func(*dbHandle) migrate.Migrator { return s })
+			}
+		})
+		app, err := galleon.New(append(base(mod),
+			galleon.Coordination(b),
+			galleon.ConfigJSON([]byte(`{"managed_coord": {"Value": "configured"}, "migrate": {"allow_unknown": true}}`)))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.WithMigrations(context.Background(), fn); err != nil {
+			t.Fatal(err)
+		}
+		return life
+	}
+	status := func(ctx context.Context, m *galleon.Migrations) error {
+		_, err := m.Status(ctx)
+		return err
+	}
+	applyTwice := func(ctx context.Context, m *galleon.Migrations) error {
+		_, err := m.Apply(ctx)
+		_, err2 := m.Apply(ctx)
+		return errors.Join(err, err2)
+	}
+	applyOne := func(ctx context.Context, m *galleon.Migrations) error {
+		r, err := m.Runner()
+		if err != nil {
+			return err
+		}
+		_, err = r.ApplyOne(ctx, "schema")
+		return err
+	}
+	for _, tc := range []struct {
+		name  string
+		needs string
+		fn    func(context.Context, *galleon.Migrations) error
+		want  []string
+	}{
+		{"status", "", status, []string{"start db", "stop db"}},
+		{"apply", "", applyTwice, []string{"start db", "start backend configured", "stop db", "stop backend"}},
+		{"apply one, through the runner", "", applyOne, []string{"start db", "start backend configured", "stop db", "stop backend"}},
+		{"status of a migrator that takes the backend", "seam", status, []string{"start backend configured", "start db", "stop db", "stop backend"}},
+		{"status of a migrator that takes the backend's own type", "own type", status, []string{"start backend configured", "start db", "stop db", "stop backend"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := run(t, tc.needs, tc.fn); !slices.Equal(got, tc.want) {
+				t.Errorf("lifecycle = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWithMigrationsAppliesNothingWithoutItsBackend(t *testing.T) {
+	var mu sync.Mutex
+	var applied, life []string
+	s := newStub("schema", &applied, &mu)
+	mod := migratorModule("m", func(r *galleon.Registry) {
+		galleon.Migrator(r, "schema", func() migrate.Migrator { return s })
+	})
+	app, err := galleon.New(append(base(mod),
+		galleon.Coordination(&failingBackend{managedBackend{Backend: local.New(), log: &life}}),
+		galleon.ConfigJSON([]byte(`{"migrate": {"allow_unknown": true}}`)))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.WithMigrations(context.Background(), func(ctx context.Context, m *galleon.Migrations) error {
+		_, err := m.Apply(ctx)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), `starting coordination backend "local": unreachable`) {
+		t.Fatalf("apply without its backend = %v", err)
+	}
+	if len(applied) != 0 || len(life) != 0 {
+		t.Errorf("applied %v, lifecycle %v", applied, life)
+	}
+}
+
+// A backend that connected when it was made is stopped even if nothing
+// needed it.
+func TestWithMigrationsStopsABackendItNeverStarted(t *testing.T) {
+	b := &stoppingBackend{Backend: local.New()}
+	app, err := galleon.New(append(base(), galleon.Coordination(b))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.WithMigrations(context.Background(), func(context.Context, *galleon.Migrations) error { return nil }); err == nil {
+		t.Fatal("an app without migrators ran")
+	}
+	if b.stops != 1 {
+		t.Errorf("stopped %d times, want once", b.stops)
+	}
+}
+
+// An apply left running can't start the backend once it would never be
+// stopped.
+func TestWithMigrationsStartsNoBackendOnceItReturned(t *testing.T) {
+	var mu sync.Mutex
+	var applied, life []string
+	s := newStub("schema", &applied, &mu)
+	mod := migratorModule("m", func(r *galleon.Registry) {
+		galleon.Migrator(r, "schema", func() migrate.Migrator { return s })
+	})
+	app, err := galleon.New(append(base(mod),
+		galleon.Coordination(&managedBackend{Backend: local.New(), log: &life}),
+		galleon.ConfigJSON([]byte(`{"managed_coord": {"Value": "configured"}, "migrate": {"allow_unknown": true}}`)))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner *migrate.Runner
+	if err := app.WithMigrations(context.Background(), func(_ context.Context, m *galleon.Migrations) (err error) {
+		runner, err = m.Runner()
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Apply(context.Background()); err == nil {
+		t.Error("applied after WithMigrations returned")
+	}
+	if len(applied) != 0 || len(life) != 0 {
+		t.Errorf("applied %v, lifecycle %v", applied, life)
+	}
+}
+
+// The database stops before a backend that connected when it was made.
+type orderedStop struct {
+	*local.Backend
+	log *[]string
+}
+
+func (b *orderedStop) Stop(context.Context) error {
+	*b.log = append(*b.log, "stop backend")
+	return nil
+}
+
+func TestWithMigrationsStopsAnUnstartedBackendLast(t *testing.T) {
+	var mu sync.Mutex
+	var applied, life []string
+	s := newStub("schema", &applied, &mu)
+	mod := migratorModule("m", func(r *galleon.Registry) {
+		galleon.Provide[*dbHandle](r, func() *dbHandle { return &dbHandle{&lifecycle{"db", &life}} })
+		galleon.Migrator(r, "schema", func(*dbHandle) migrate.Migrator { return s })
+	})
+	app, err := galleon.New(append(base(mod), galleon.Coordination(&orderedStop{local.New(), &life}))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.WithMigrations(context.Background(), func(context.Context, *galleon.Migrations) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"start db", "stop db", "stop backend"}; !slices.Equal(life, want) {
+		t.Errorf("lifecycle = %v, want %v", life, want)
 	}
 }

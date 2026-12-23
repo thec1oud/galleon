@@ -423,7 +423,7 @@ func (a *App) startMigrations(ctx context.Context) error {
 	if mg == nil {
 		return nil
 	}
-	runner, built, err := a.buildMigrators()
+	runner, built, err := a.buildMigrators(a.backend.Locks())
 	if err != nil {
 		return err
 	}
@@ -457,8 +457,9 @@ func (a *App) startMigrations(ctx context.Context) error {
 }
 
 // buildMigrators builds every migrator, in order, from the started
-// providers, and a runner over them with the app's policy.
-func (a *App) buildMigrators() (*migrate.Runner, []migrate.Migrator, error) {
+// providers, and a runner over them with the app's policy, locking with
+// locks.
+func (a *App) buildMigrators(locks coord.Locker) (*migrate.Runner, []migrate.Migrator, error) {
 	mg := a.migrations
 	var built []migrate.Migrator
 	for _, m := range mg.order {
@@ -480,7 +481,7 @@ func (a *App) buildMigrators() (*migrate.Runner, []migrate.Migrator, error) {
 		built = append(built, mm)
 	}
 	runner, err := migrate.NewRunner(migrate.Config{
-		Locker:         a.backend.Locks(),
+		Locker:         locks,
 		Migrators:      built,
 		Policy:         mg.policy,
 		Logger:         a.log.With("component", "migrate"),
@@ -500,6 +501,13 @@ func (a *App) buildMigrators() (*migrate.Runner, []migrate.Migrator, error) {
 // apply anything fn doesn't, and it runs no hooks, gates nothing and
 // starts no other provider, such as a server. The policy, the
 // coordination lock and the config are the ones boot would use.
+//
+// The coordination backend starts just before the first apply, or before the
+// providers when a migrator needs it, and stops last. So asking for the
+// status or a plan neither needs the backend's store nor joins its cluster.
+// A migrator needs it when what its constructor takes, or what that depends
+// on, takes the coord.Backend; one given only a part of the backend, such as
+// a coord.Locker made before New, finds it not started.
 //
 // Like Start, it runs once: the app can't be started afterwards. It fails
 // without calling fn when the app has no migrators. While fn runs, Resolve
@@ -524,13 +532,22 @@ func (a *App) WithMigrations(ctx context.Context, fn func(ctx context.Context, m
 	a.state = stateMigrating
 	a.mu.Unlock()
 
+	backend := &commandBackend{app: a}
 	// Deferred, so a panic in fn, a provider or a constructor still stops
 	// what was started.
 	defer func() {
+		started := backend.close()
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.settings.stopTimeout)
 		defer cancel()
-		if serr := a.stopAll(stopCtx); serr != nil {
+		backendTime := a.backendTime(stopCtx)
+		if serr := a.stopAll(stopCtx, backendTime); serr != nil {
 			err = errors.Join(err, serr)
+		}
+		if _, ok := a.backend.(Starter); !ok && !started {
+			// One that connected when it was made is stopped all the same.
+			if serr := a.stopBackend(stopCtx, backendTime); serr != nil {
+				err = errors.Join(err, serr)
+			}
 		}
 		if terr := shutdownTelemetry(stopCtx, &a.settings); terr != nil {
 			err = errors.Join(err, terr)
@@ -539,14 +556,81 @@ func (a *App) WithMigrations(ctx context.Context, fn func(ctx context.Context, m
 		a.state, a.migratorsUp = stateStopped, false
 		a.mu.Unlock()
 	}()
-	return a.withMigrations(ctx, fn)
+	return a.withMigrations(ctx, backend, fn)
 }
 
-func (a *App) withMigrations(ctx context.Context, fn func(ctx context.Context, m *Migrations) error) error {
+// commandBackend starts the app's backend for WithMigrations, the first time
+// something is to be applied.
+type commandBackend struct {
+	app *App
+
+	mu     sync.Mutex // fn may apply from several goroutines
+	warned bool
+	closed bool
+}
+
+// start starts the backend, once. Before an apply, it warns of a lock that
+// other processes don't share.
+func (b *commandBackend) start(ctx context.Context, applying bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return errors.New("galleon: WithMigrations has returned, so nothing more can be applied")
+	}
+	if caps := b.app.backend.Capabilities(); applying && !b.warned && caps.Scope == coord.ScopeProcess {
+		b.warned = true
+		b.app.log.WarnContext(ctx, "the migration lock holds within this process only: make sure no other process, such as a node or another migrate apply, is applying migrations", "backend", caps.Name)
+	}
+	if b.app.backendStarted {
+		return nil
+	}
+	return b.app.startBackend(ctx)
+}
+
+// close keeps the backend from starting from now on, and reports whether it
+// had.
+func (b *commandBackend) close() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	return b.app.backendStarted
+}
+
+// startingLocker is the backend's Locker, for a Runner that may be used
+// without Migrations.Apply: it starts the backend first.
+type startingLocker struct {
+	coord.Locker
+	backend *commandBackend
+}
+
+func (l startingLocker) Acquire(ctx context.Context, key string, ttl time.Duration) (coord.Lease, error) {
+	if err := l.backend.start(ctx, true); err != nil {
+		return nil, err
+	}
+	return l.Locker.Acquire(ctx, key, ttl)
+}
+
+func (l startingLocker) TryAcquire(ctx context.Context, key string, ttl time.Duration) (coord.Lease, bool, error) {
+	if err := l.backend.start(ctx, true); err != nil {
+		return nil, false, err
+	}
+	return l.Locker.TryAcquire(ctx, key, ttl)
+}
+
+func (a *App) withMigrations(ctx context.Context, backend *commandBackend, fn func(ctx context.Context, m *Migrations) error) error {
 	if a.migrations == nil {
 		return errs.New(errs.FailedPrecondition, migrate.CodeNotSupported, "the app has no migrators: a module registers one with galleon.Migrator")
 	}
 	need := a.migratorProviders()
+	for p := range need {
+		// The backend may be supplied under its own type too.
+		if p.ctor.IsValid() || !p.value.IsValid() || !p.value.Comparable() || p.value.Interface() != any(a.backend) {
+			continue
+		}
+		if err := backend.start(ctx, false); err != nil {
+			return err
+		}
+	}
 	for _, p := range a.buildOrder {
 		if !need[p] {
 			continue
@@ -564,17 +648,14 @@ func (a *App) withMigrations(ctx context.Context, fn func(ctx context.Context, m
 		}
 		a.started = append(a.started, p)
 	}
-	runner, _, err := a.buildMigrators()
+	runner, _, err := a.buildMigrators(startingLocker{a.backend.Locks(), backend})
 	if err != nil {
 		return err
 	}
 	// No gate is polled here, so an apply has none to refresh.
 	a.migrations.handle.set(runner, func(context.Context) {})
-	if caps := a.backend.Capabilities(); caps.Scope == coord.ScopeProcess {
-		a.migrations.handle.warnApply(func(ctx context.Context) {
-			a.log.WarnContext(ctx, "the migration lock holds within this process only: make sure no other process, such as a node or another migrate apply, is applying migrations", "backend", caps.Name)
-		})
-	}
+	// Started here too, so its failure isn't taken for one of the lock.
+	a.migrations.handle.beforeApply(func(ctx context.Context) error { return backend.start(ctx, true) })
 	a.mu.Lock()
 	a.migratorsUp = true // Resolve may now read what started
 	a.mu.Unlock()
@@ -675,8 +756,8 @@ func (g *migrationGate) refreshLocked(ctx context.Context) {
 type Migrations struct {
 	mu      sync.Mutex
 	runner  *migrate.Runner
-	refresh func(ctx context.Context) // rereads every gate
-	warn    func(ctx context.Context) // before an apply; nil outside WithMigrations
+	refresh func(ctx context.Context)       // rereads every gate
+	before  func(ctx context.Context) error // before an apply; nil outside WithMigrations
 }
 
 func (m *Migrations) set(r *migrate.Runner, refresh func(ctx context.Context)) {
@@ -685,11 +766,11 @@ func (m *Migrations) set(r *migrate.Runner, refresh func(ctx context.Context)) {
 	m.runner, m.refresh = r, refresh
 }
 
-// warnApply has Apply call warn before it applies anything.
-func (m *Migrations) warnApply(warn func(ctx context.Context)) {
+// beforeApply has Apply call before first, and apply nothing if it fails.
+func (m *Migrations) beforeApply(before func(ctx context.Context) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.warn = warn
+	m.before = before
 }
 
 // Runner returns the app's migration runner, or an error when the app has
@@ -730,10 +811,12 @@ func (m *Migrations) Apply(ctx context.Context) ([]migrate.ApplyReport, error) {
 		return nil, err
 	}
 	m.mu.Lock()
-	warn := m.warn
+	before := m.before
 	m.mu.Unlock()
-	if warn != nil {
-		warn(ctx)
+	if before != nil {
+		if err := before(ctx); err != nil {
+			return nil, err
+		}
 	}
 	reps, err := r.Apply(ctx)
 	m.mu.Lock()

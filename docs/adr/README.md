@@ -37,6 +37,9 @@ the old one. [ADR 0001](0001-record-architecture-decisions.md) explains why.
 | 0022 | [Ship the frontend as a battery: templ, fragment responses, and Vite as a seam](0022-frontend-battery.md) | Accepted |
 | 0023 | [Run commands as subcommands of the app's own binary](0023-commands-are-subcommands-of-the-apps-binary.md) | Accepted |
 | 0024 | [Start only what a command needs, and act on nothing at boot](0024-commands-start-only-what-they-need.md) | Accepted |
+| 0025 | [Keep coord-pg's leases as rows judged on the database's clock, fenced by one durable epoch](0025-leases-fenced-by-one-durable-epoch.md) | Accepted |
+| 0026 | [Keep coord-pg's pub/sub at-most-once over LISTEN/NOTIFY, with a channel per topic](0026-pg-pubsub-is-at-most-once.md) | Accepted |
+| 0027 | [Let a coordination backend own its config and lifecycle through the app](0027-a-backend-owns-its-lifecycle-through-the-app.md) | Accepted |
 
 Records 0002 to 0022 were written on 2026-10-22 from the design discussion
 that preceded them. Their dates are when each decision was first committed
