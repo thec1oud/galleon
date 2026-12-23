@@ -53,7 +53,7 @@ These guarantees last as long as the database's commits do. If the primary can f
 
 Pub/sub stays at-most-once on purpose ([0102](/docs/decisions/0102-pg-pubsub-is-at-most-once)). Anything that must not be lost goes through an outbox.
 
-The backend is a module, so `galleon.Coordination` installs it: it reads its config section, starts before every provider and stops after them all ([0103](/docs/decisions/0103-a-backend-owns-its-lifecycle-through-the-app)). Its keys are in the [configuration reference](/docs/reference/config#coord-pg), and its errors in the [errors reference](/docs/reference/errors#coord-pg).
+The backend is a module, so `galleon.Coordination` installs it: it reads its config section, starts before every provider and stops after them all. A `migrate` command starts it only to apply, or when a migrator takes it ([0103](/docs/decisions/0103-a-backend-owns-its-lifecycle-through-the-app)). Its keys are in the [configuration reference](/docs/reference/config#coord-pg), and its errors in the [errors reference](/docs/reference/errors#coord-pg).
 
 ## Leases and fencing
 

@@ -25,6 +25,10 @@ the app when it implements the kernel's own interfaces:
   and has a few seconds of its own when they used up the shutdown's time. One
   that has nothing to start is stopped even if the app never started.
 
+A migrate command (`App.WithMigrations`) starts the backend only to apply,
+or when a migrator's constructor needs it, so `migrate status` and
+`migrate plan` neither need the backend's store nor join its cluster.
+
 Installing the same backend in `galleon.Modules` as well fails boot with a
 message saying why.
 

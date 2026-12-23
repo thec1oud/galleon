@@ -86,7 +86,8 @@ func Name(name string) Option { return func(s *settings) { s.name = name } }
 // so it can read its own config section; if it is a Starter, it starts
 // before every provider, and if it is a Stopper, it stops after them all.
 // One that has nothing to start is stopped even if the app never starts, or
-// New fails.
+// New fails. Under WithMigrations, it starts only to apply, or when a
+// migrator needs it.
 func Coordination(b coord.Backend) Option { return func(s *settings) { s.backend = b } }
 
 func Modules(m ...Module) Option { return func(s *settings) { s.modules = append(s.modules, m...) } }
@@ -451,15 +452,9 @@ func (a *App) Start(ctx context.Context) error {
 		return err
 	}
 
-	if s, ok := a.backend.(Starter); ok {
-		sctx, cancel := context.WithTimeout(ctx, a.settings.startTimeout)
-		err := s.Start(sctx)
-		cancel()
-		if err != nil {
-			return fail(fmt.Errorf("starting coordination backend %q: %w", a.backend.Capabilities().Name, err))
-		}
+	if err := a.startBackend(ctx); err != nil {
+		return fail(err)
 	}
-	a.backendStarted = true
 	for _, p := range a.buildOrder {
 		if err := a.build(p); err != nil {
 			return fail(err)
@@ -586,6 +581,19 @@ func (a *App) Shutdown(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// startBackend starts the coordination backend, if it has a start.
+func (a *App) startBackend(ctx context.Context) error {
+	if s, ok := a.backend.(Starter); ok {
+		sctx, cancel := context.WithTimeout(ctx, a.settings.startTimeout)
+		defer cancel()
+		if err := s.Start(sctx); err != nil {
+			return fmt.Errorf("starting coordination backend %q: %w", a.backend.Capabilities().Name, err)
+		}
+	}
+	a.backendStarted = true
+	return nil
 }
 
 // stopAll stops what started. The backend has at least backendTime, even when
